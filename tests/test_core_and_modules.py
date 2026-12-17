@@ -483,3 +483,239 @@ async def test_token_manager_parallel_refresh_executes_once_with_local_and_redis
 
     await async_http.aclose()
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_catalog_sync_preserves_existing_hpp_and_detects_low_stock(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    from app.modules.catalog_sync import check_low_stock_items, sync_shop_products
+
+    # Seed 1 produk lama yang sudah memiliki HPP manual 42.000
+    await upsert_product_hpp(
+        db_session,
+        item_id=301,
+        product_name="Nama Lama",
+        hpp_idr=42000.0,
+        selling_price_idr=70000.0,
+        sku_code="SKU-OLD",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/v2/auth/token/get":
+            return httpx.Response(
+                200,
+                json={"access_token": "tok_ok", "refresh_token": "ref_ok", "expire_in": 14400},
+            )
+        if request.url.path == "/api/v2/product/get_item_list":
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "item": [{"item_id": 301}, {"item_id": 302}],
+                        "has_next_page": False,
+                    }
+                },
+            )
+        if request.url.path == "/api/v2/product/get_item_base_info":
+            return httpx.Response(
+                200,
+                json={
+                    "response": {
+                        "item_list": [
+                            {
+                                "item_id": 301,
+                                "item_name": "Kaos Premium Updated",
+                                "item_sku": "KAOS-301",
+                                "price_info": [{"current_price": 85000.0}],
+                                "stock_info_v2": {"summary_info": {"total_available_stock": 2}},
+                            },
+                            {
+                                "item_id": 302,
+                                "item_name": "Totebag Kanvas Baru",
+                                "item_sku": "BAG-302",
+                                "price_info": [{"current_price": 55000.0}],
+                                "stock_info_v2": {"summary_info": {"total_available_stock": 10}},
+                            },
+                        ]
+                    }
+                },
+            )
+        return httpx.Response(404, json={"error": "not_found"})
+
+    async_http = httpx.AsyncClient(
+        base_url=test_settings.shopee_host,
+        transport=httpx.MockTransport(handler),
+    )
+    client = ShopeeClient(test_settings, http_client=async_http)
+    tm = TokenManager(test_settings, client)
+    await tm.exchange_code(db_session, code="c_sync", shop_id=555001)
+
+    sync_res = await sync_shop_products(db_session, test_settings, client, tm)
+    assert sync_res.synced_count == 2
+    assert sync_res.updated_count == 1
+    assert sync_res.created_count == 1
+    assert sync_res.missing_hpp_item_ids == [302]
+
+    # Verifikasi HPP produk lama (301) TIDAK tertimpa 0, namun nama & harga jual terupdate
+    from sqlalchemy import select
+    from app.db.models import ProductHPP
+
+    rows = {
+        r.item_id: r
+        for r in (await db_session.execute(select(ProductHPP))).scalars().all()
+    }
+    assert rows[301].hpp_idr == 42000.0
+    assert rows[301].product_name == "Kaos Premium Updated"
+    assert rows[301].selling_price_idr == 85000.0
+    assert rows[302].hpp_idr == 0.0
+    assert rows[302].selling_price_idr == 55000.0
+
+    # Verifikasi deteksi stok menipis (threshold default=3 -> hanya item 301 dengan stok=2)
+    low_stock = await check_low_stock_items(db_session, test_settings, client, tm)
+    assert len(low_stock) == 1
+    assert low_stock[0].item_id == 301
+    assert low_stock[0].available_stock == 2
+    assert low_stock[0].threshold == test_settings.low_stock_threshold
+    await async_http.aclose()
+
+
+@pytest.mark.asyncio
+async def test_products_sync_and_low_stock_endpoints_protected_by_api_key(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    from app.config import get_settings
+    from app.db.session import get_db_session
+    from app.main import create_app
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    async def _override_session():
+        yield db_session
+
+    app.dependency_overrides[get_db_session] = _override_session
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://test.alwaystous.id") as ac:
+        assert (await ac.post("/api/products/sync")).status_code == 401
+        assert (await ac.get("/api/products/low-stock")).status_code == 401
+
+
+def test_local_runner_registers_expected_apscheduler_jobs(test_settings: Settings) -> None:
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    from app.local_runner import build_local_scheduler
+
+    scheduler = build_local_scheduler(test_settings)
+    jobs = {job.id: job for job in scheduler.get_jobs()}
+
+    assert set(jobs.keys()) == {"auto_boost", "reactive_promo_check", "daily_profit_digest"}
+    assert isinstance(jobs["auto_boost"].trigger, IntervalTrigger)
+    assert jobs["auto_boost"].trigger.interval == timedelta(hours=4)
+    assert isinstance(jobs["reactive_promo_check"].trigger, IntervalTrigger)
+    assert jobs["reactive_promo_check"].trigger.interval == timedelta(hours=6)
+    assert isinstance(jobs["daily_profit_digest"].trigger, CronTrigger)
+    assert str(jobs["daily_profit_digest"].trigger.timezone) == "Asia/Jakarta"
+
+
+@pytest.mark.asyncio
+async def test_local_runner_starts_and_stops_cleanly_without_telegram_token(
+    test_settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app import local_runner
+
+    no_tg_settings = test_settings.model_copy(update={"telegram_bot_token": ""})
+    init_called = False
+    serve_called = False
+
+    async def _fake_init_db() -> None:
+        nonlocal init_called
+        init_called = True
+
+    async def _fake_serve(self) -> None:
+        nonlocal serve_called
+        serve_called = True
+
+    monkeypatch.setattr(local_runner, "init_db", _fake_init_db)
+    monkeypatch.setattr(local_runner.uvicorn.Server, "serve", _fake_serve)
+
+    await local_runner.run_local_app(no_tg_settings)
+    assert init_called is True
+    assert serve_called is True
+
+
+@pytest.mark.asyncio
+async def test_webhook_processor_sends_low_stock_alert_on_order_update(
+    test_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.db.models import WebhookEvent
+    from app.modules import catalog_sync, profit_radar, webhook_processor
+
+    db_file = tmp_path / "webhook_stock.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    async with factory() as s:
+        ev = WebhookEvent(code=3, shop_id=555001, payload={"code": 3}, processed=False)
+        s.add(ev)
+        await s.commit()
+        await s.refresh(ev)
+        event_id = ev.id
+
+    tg_settings = test_settings.model_copy(
+        update={"telegram_bot_token": "fake:token", "telegram_admin_chat_id": "123456"}
+    )
+    sent_messages: list[str] = []
+
+    async def _fake_send(self, text: str) -> bool:
+        sent_messages.append(text)
+        return True
+
+    async def _fake_sync_order(session, settings, client, tm, *, order_sn: str, shop_id: int):
+        return OrderProfitRecord(
+            order_sn=order_sn,
+            shop_id=shop_id,
+            order_status="READY_TO_SHIP",
+            order_created_at=datetime.now(timezone.utc),
+            gross_amount_idr=100000.0,
+            escrow_amount_idr=91000.0,
+            total_hpp_idr=50000.0,
+            net_profit_idr=41000.0,
+            margin_pct=41.0,
+            hpp_missing=False,
+            items_json=[{"item_id": 301, "qty": 1}],
+        )
+
+    async def _fake_low_stock(session, settings, client, tm, *, item_ids=None, shop_id=None):
+        assert item_ids == [301]
+        return [
+            catalog_sync.LowStockItem(
+                item_id=301,
+                product_name="Kaos Premium",
+                available_stock=2,
+                threshold=3,
+            )
+        ]
+
+    monkeypatch.setattr(webhook_processor, "get_settings", lambda: tg_settings)
+    monkeypatch.setattr(webhook_processor, "get_session_factory", lambda: factory)
+    monkeypatch.setattr(webhook_processor.TelegramNotifier, "send", _fake_send)
+    monkeypatch.setattr(webhook_processor, "sync_single_order_profit", _fake_sync_order)
+    monkeypatch.setattr(webhook_processor, "check_low_stock_items", _fake_low_stock)
+
+    await webhook_processor.process_webhook_event(
+        event_id=event_id,
+        payload={"code": 3, "shop_id": 555001, "data": {"ordersn": "ORD-LOW-1", "status": "READY_TO_SHIP"}},
+    )
+
+    assert len(sent_messages) == 2
+    assert "ORD-LOW-1" in sent_messages[0]
+    assert "Stok Menipis" in sent_messages[1]
+    assert "Kaos Premium" in sent_messages[1]
+    await engine.dispose()

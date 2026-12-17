@@ -20,6 +20,8 @@ class Settings(BaseSettings):
     app_env: str = "sandbox"
     debug: bool = True
     public_base_url: str = "https://localhost:8000"
+    local_host: str = "127.0.0.1"
+    local_port: int = Field(default=8000, ge=1, le=65535)
 
     # Shopee Open Platform
     shopee_host: str = "https://openplatform.sandbox.test-stable.shopee.sg"
