@@ -1,0 +1,172 @@
+"""Entry point FastAPI untuk AlwaysToUs Shopee Growth Autopilot Core."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import asynccontextmanager
+from typing import Any
+
+from fastapi import Depends, FastAPI, HTTPException
+from pydantic import BaseModel, Field
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.config import Settings, get_settings
+from app.core.shopee_client import ShopeeAPIError, ShopeeClient
+from app.core.token_manager import TokenManager, TokenNotFoundError
+from app.core.webhook_router import router as shopee_router
+from app.db.models import ProductHPP
+from app.db.session import get_db_session, init_db
+from app.modules.boost_scheduler import run_auto_boost
+from app.modules.profit_radar import get_profit_summary, upsert_product_hpp
+from app.modules.reactive_promo import (
+    evaluate_and_maybe_launch_reactive_promo,
+    stop_active_promos,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await init_db()
+    yield
+
+
+class HPPInput(BaseModel):
+    item_id: int = Field(..., gt=0)
+    model_id: int = Field(default=0, ge=0)
+    sku_code: str = ""
+    product_name: str = Field(..., min_length=1, max_length=255)
+    hpp_idr: float = Field(..., ge=0)
+    selling_price_idr: float = Field(default=0.0, ge=0)
+    boost_priority: int = 0
+    boost_enabled: bool = True
+
+
+def create_app() -> FastAPI:
+    settings = get_settings()
+    app = FastAPI(
+        title=settings.app_name,
+        version="0.1.0",
+        description="Shopee Open Platform API v2 Growth Autopilot Core (Fase 1 MVP).",
+        lifespan=lifespan,
+    )
+    app.include_router(shopee_router)
+
+    @app.get("/health", tags=["System"])
+    async def health(cfg: Settings = Depends(get_settings)) -> dict[str, str]:
+        return {
+            "status": "ok",
+            "app": cfg.app_name,
+            "env": cfg.app_env,
+        }
+
+    @app.get("/api/hpp", tags=["Profit Radar"])
+    async def list_hpp(session: AsyncSession = Depends(get_db_session)) -> list[dict[str, Any]]:
+        rows = (await session.execute(select(ProductHPP))).scalars().all()
+        return [
+            {
+                "item_id": r.item_id,
+                "model_id": r.model_id,
+                "sku_code": r.sku_code,
+                "product_name": r.product_name,
+                "hpp_idr": r.hpp_idr,
+                "selling_price_idr": r.selling_price_idr,
+                "boost_priority": r.boost_priority,
+                "boost_enabled": r.boost_enabled,
+            }
+            for r in rows
+        ]
+
+    @app.post("/api/hpp", tags=["Profit Radar"])
+    async def save_hpp(
+        body: HPPInput,
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        rec = await upsert_product_hpp(
+            session,
+            item_id=body.item_id,
+            model_id=body.model_id,
+            sku_code=body.sku_code,
+            product_name=body.product_name,
+            hpp_idr=body.hpp_idr,
+            selling_price_idr=body.selling_price_idr,
+            boost_priority=body.boost_priority,
+            boost_enabled=body.boost_enabled,
+        )
+        return {"status": "saved", "id": rec.id, "item_id": rec.item_id}
+
+    @app.get("/api/profit/summary", tags=["Profit Radar"])
+    async def profit_summary(
+        days: int = 7,
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        summary = await get_profit_summary(session, shop_id=cfg.shopee_shop_id, days=days)
+        return summary.__dict__
+
+    @app.post("/api/boost/run", tags=["Autopilot"])
+    async def trigger_boost(
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            res = await run_auto_boost(session, cfg, client, tm)
+            return res.__dict__
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post("/api/promo/evaluate", tags=["Autopilot"])
+    async def evaluate_promo(
+        force_activate: bool = False,
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            ev = await evaluate_and_maybe_launch_reactive_promo(
+                session, cfg, client, tm, force_activate=force_activate
+            )
+            return {
+                "should_trigger": ev.should_trigger,
+                "safe_margin_ok": ev.safe_margin_ok,
+                "hours_since_last_order": ev.hours_since_last_order,
+                "baseline_margin_pct": ev.baseline_margin_pct,
+                "estimated_margin_after_pct": ev.estimated_margin_after_pct,
+                "recommended_discount_pct": ev.recommended_discount_pct,
+                "reason": ev.reason,
+                "voucher_code": ev.promo_run.voucher_code if ev.promo_run else None,
+            }
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post("/api/promo/stop", tags=["Autopilot"])
+    async def emergency_stop_promo(
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            ended = await stop_active_promos(session, cfg, client, tm)
+            return {"ended_voucher_codes": ended}
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    return app
+
+
+app = create_app()
