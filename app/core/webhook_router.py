@@ -10,7 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
-from app.core.security import verify_webhook_signature
+from app.core.security import require_admin_api_key, verify_webhook_signature
 from app.core.shopee_client import ShopeeAPIError, ShopeeClient
 from app.core.token_manager import TokenManager
 from app.db.models import WebhookEvent
@@ -27,7 +27,11 @@ async def dispatch_webhook_event(event_id: int, payload: dict[str, Any]) -> None
     await process_webhook_event(event_id=event_id, payload=payload)
 
 
-@router.get("/oauth/authorize-url", tags=["OAuth"])
+@router.get(
+    "/oauth/authorize-url",
+    tags=["OAuth"],
+    dependencies=[Depends(require_admin_api_key)],
+)
 async def get_authorize_url(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, str]:

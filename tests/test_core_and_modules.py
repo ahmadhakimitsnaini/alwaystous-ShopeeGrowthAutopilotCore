@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import httpx
 import pytest
@@ -41,6 +43,7 @@ def test_settings() -> Settings:
         shopee_push_partner_key="sandbox_push_secret_key",
         shopee_shop_id=555001,
         token_encryption_key=Fernet.generate_key().decode(),
+        admin_api_key="test-admin-api-key-secret",
         database_url="sqlite+aiosqlite:///:memory:",
         min_safe_margin_pct=15.0,
         cold_shop_hours=36,
@@ -337,3 +340,146 @@ async def test_webhook_endpoint_verifies_hmac_signature(
         assert resp_ok.text == ""
         assert len(dispatched) == 1
         assert dispatched[0][1]["code"] == 1
+
+
+@pytest.mark.asyncio
+async def test_admin_endpoints_require_valid_api_key_while_public_routes_remain_open(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    from app.config import get_settings
+    from app.db.session import get_db_session
+    from app.main import create_app
+
+    app = create_app()
+    app.dependency_overrides[get_settings] = lambda: test_settings
+
+    async def _override_session():
+        yield db_session
+
+    app.dependency_overrides[get_db_session] = _override_session
+
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="https://test.alwaystous.id") as ac:
+        # 1. Endpoint publik /health tetap 200 tanpa X-API-Key
+        resp_health = await ac.get("/health")
+        assert resp_health.status_code == 200
+
+        # 2. Seluruh endpoint admin wajib menolak 401 tanpa header atau dengan kunci salah
+        protected_calls = [
+            ("GET", "/api/hpp", None),
+            ("POST", "/api/hpp", {"item_id": 1, "product_name": "Tes", "hpp_idr": 10000}),
+            ("GET", "/api/profit/summary", None),
+            ("POST", "/api/boost/run", None),
+            ("POST", "/api/promo/evaluate", None),
+            ("POST", "/api/promo/stop", None),
+            ("GET", "/oauth/authorize-url", None),
+        ]
+        for method, path, payload in protected_calls:
+            resp_no_key = await ac.request(method, path, json=payload)
+            assert resp_no_key.status_code == 401, f"{method} {path} harus 401 tanpa X-API-Key"
+
+            resp_bad_key = await ac.request(
+                method,
+                path,
+                json=payload,
+                headers={"X-API-Key": "wrong-api-key"},
+            )
+            assert resp_bad_key.status_code == 401, f"{method} {path} harus 401 dengan X-API-Key salah"
+
+        # 3. Dengan X-API-Key valid, endpoint admin merespons 200
+        valid_headers = {"X-API-Key": test_settings.admin_api_key}
+        assert (await ac.get("/api/hpp", headers=valid_headers)).status_code == 200
+        assert (await ac.get("/api/profit/summary", headers=valid_headers)).status_code == 200
+        auth_url_resp = await ac.get("/oauth/authorize-url", headers=valid_headers)
+        assert auth_url_resp.status_code == 200
+        assert "authorize_url" in auth_url_resp.json()
+
+
+@pytest.mark.asyncio
+async def test_token_manager_parallel_refresh_executes_once_with_local_and_redis_lock(
+    test_settings: Settings, tmp_path: Path
+) -> None:
+    db_file = tmp_path / "token_lock.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    refresh_calls = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_calls
+        if request.url.path == "/api/v2/auth/token/get":
+            return httpx.Response(
+                200,
+                json={"access_token": "tok_expiring", "refresh_token": "ref_1", "expire_in": 120},
+            )
+        if request.url.path == "/api/v2/auth/access_token/get":
+            refresh_calls += 1
+            await asyncio.sleep(0.05)  # simulasi latensi jaringan agar 2 coroutine bertabrakan
+            return httpx.Response(
+                200,
+                json={"access_token": "tok_fresh_once", "refresh_token": "ref_2", "expire_in": 14400},
+            )
+        return httpx.Response(404, json={"error": "not_found"})
+
+    async_http = httpx.AsyncClient(
+        base_url=test_settings.shopee_host,
+        transport=httpx.MockTransport(handler),
+    )
+    client = ShopeeClient(test_settings, http_client=async_http)
+
+    # Kasus A: Mode lokal (USE_REDIS_QUEUE=False) -> asyncio.Lock + double-checked locking
+    tm_local = TokenManager(test_settings, client)
+    async with factory() as seed_session:
+        await tm_local.exchange_code(seed_session, code="code_seed", shop_id=555001)
+
+    async def _worker_local() -> str:
+        async with factory() as s:
+            return await tm_local.get_valid_access_token(s, 555001)
+
+    tokens_local = await asyncio.gather(_worker_local(), _worker_local())
+    assert tokens_local == ["tok_fresh_once", "tok_fresh_once"]
+    assert refresh_calls == 1
+
+    # Kasus B: Mode Redis (USE_REDIS_QUEUE=True) -> menggunakan Redis lock key lock:shopee:token:{shop_id}
+    lock_events: list[tuple[str, str, int]] = []
+    shared_async_lock = asyncio.Lock()
+
+    class _FakeRedisLock:
+        def __init__(self, name: str, timeout: int) -> None:
+            self.name = name
+            self.timeout = timeout
+
+        async def acquire(self, blocking: bool = True) -> bool:
+            await shared_async_lock.acquire()
+            lock_events.append(("acquire", self.name, self.timeout))
+            return True
+
+        async def release(self) -> None:
+            lock_events.append(("release", self.name, self.timeout))
+            shared_async_lock.release()
+
+    class _FakeRedis:
+        def lock(self, name: str, timeout: int = 30, blocking_timeout: int = 30) -> _FakeRedisLock:
+            return _FakeRedisLock(name=name, timeout=timeout)
+
+    redis_settings = test_settings.model_copy(update={"use_redis_queue": True})
+    tm_redis = TokenManager(redis_settings, client, redis_client=_FakeRedis())
+    refresh_calls = 0
+
+    async with factory() as seed_session:
+        await tm_redis.exchange_code(seed_session, code="code_seed_2", shop_id=555001)
+
+    async def _worker_redis() -> str:
+        async with factory() as s:
+            return await tm_redis.get_valid_access_token(s, 555001)
+
+    tokens_redis = await asyncio.gather(_worker_redis(), _worker_redis())
+    assert tokens_redis == ["tok_fresh_once", "tok_fresh_once"]
+    assert refresh_calls == 1
+    assert ("acquire", "lock:shopee:token:555001", 30) in lock_events
+    assert ("release", "lock:shopee:token:555001", 30) in lock_events
+
+    await async_http.aclose()
+    await engine.dispose()

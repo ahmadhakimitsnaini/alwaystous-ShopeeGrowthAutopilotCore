@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
+from app.core.security import configure_http_logging, require_admin_api_key
 from app.core.shopee_client import ShopeeAPIError, ShopeeClient
 from app.core.token_manager import TokenManager, TokenNotFoundError
 from app.core.webhook_router import router as shopee_router
@@ -28,6 +29,7 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
 )
+configure_http_logging()
 
 
 @asynccontextmanager
@@ -65,7 +67,7 @@ def create_app() -> FastAPI:
             "env": cfg.app_env,
         }
 
-    @app.get("/api/hpp", tags=["Profit Radar"])
+    @app.get("/api/hpp", tags=["Profit Radar"], dependencies=[Depends(require_admin_api_key)])
     async def list_hpp(session: AsyncSession = Depends(get_db_session)) -> list[dict[str, Any]]:
         rows = (await session.execute(select(ProductHPP))).scalars().all()
         return [
@@ -82,7 +84,7 @@ def create_app() -> FastAPI:
             for r in rows
         ]
 
-    @app.post("/api/hpp", tags=["Profit Radar"])
+    @app.post("/api/hpp", tags=["Profit Radar"], dependencies=[Depends(require_admin_api_key)])
     async def save_hpp(
         body: HPPInput,
         session: AsyncSession = Depends(get_db_session),
@@ -100,7 +102,11 @@ def create_app() -> FastAPI:
         )
         return {"status": "saved", "id": rec.id, "item_id": rec.item_id}
 
-    @app.get("/api/profit/summary", tags=["Profit Radar"])
+    @app.get(
+        "/api/profit/summary",
+        tags=["Profit Radar"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
     async def profit_summary(
         days: int = 7,
         cfg: Settings = Depends(get_settings),
@@ -109,7 +115,11 @@ def create_app() -> FastAPI:
         summary = await get_profit_summary(session, shop_id=cfg.shopee_shop_id, days=days)
         return summary.__dict__
 
-    @app.post("/api/boost/run", tags=["Autopilot"])
+    @app.post(
+        "/api/boost/run",
+        tags=["Autopilot"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
     async def trigger_boost(
         cfg: Settings = Depends(get_settings),
         session: AsyncSession = Depends(get_db_session),
@@ -124,7 +134,11 @@ def create_app() -> FastAPI:
         finally:
             await client.aclose()
 
-    @app.post("/api/promo/evaluate", tags=["Autopilot"])
+    @app.post(
+        "/api/promo/evaluate",
+        tags=["Autopilot"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
     async def evaluate_promo(
         force_activate: bool = False,
         cfg: Settings = Depends(get_settings),
@@ -151,7 +165,11 @@ def create_app() -> FastAPI:
         finally:
             await client.aclose()
 
-    @app.post("/api/promo/stop", tags=["Autopilot"])
+    @app.post(
+        "/api/promo/stop",
+        tags=["Autopilot"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
     async def emergency_stop_promo(
         cfg: Settings = Depends(get_settings),
         session: AsyncSession = Depends(get_db_session),

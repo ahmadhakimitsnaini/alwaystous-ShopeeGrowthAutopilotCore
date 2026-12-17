@@ -2,14 +2,25 @@
 
 from __future__ import annotations
 
+import logging
 import time
+from collections.abc import Iterable
 from typing import Any, Optional
 from urllib.parse import urlencode
 
 import httpx
 
 from app.config import Settings
-from app.core.security import sign_public_request, sign_shop_request
+from app.core.security import (
+    configure_http_logging,
+    redact_sensitive_text,
+    redact_sensitive_url,
+    sign_public_request,
+    sign_shop_request,
+)
+
+logger = logging.getLogger(__name__)
+configure_http_logging()
 
 
 class ShopeeAPIError(RuntimeError):
@@ -22,14 +33,15 @@ class ShopeeAPIError(RuntimeError):
         request_id: str = "",
         status_code: int = 200,
         payload: Optional[dict[str, Any]] = None,
+        secrets_to_redact: Optional[Iterable[str]] = None,
     ) -> None:
         self.error = error
-        self.message = message
+        self.message = redact_sensitive_text(message, extra_secrets=secrets_to_redact)
         self.request_id = request_id
         self.status_code = status_code
         self.payload = payload or {}
         super().__init__(
-            f"ShopeeAPIError[{error}] ({status_code}): {message} (request_id={request_id})"
+            f"ShopeeAPIError[{error}] ({status_code}): {self.message} (request_id={request_id})"
         )
 
 
@@ -134,6 +146,15 @@ class ShopeeClient:
         params: dict[str, Any],
         json_body: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
+        secrets = [
+            self.settings.shopee_partner_key,
+            str(params.get("access_token") or ""),
+            str(params.get("sign") or ""),
+        ]
+        if logger.isEnabledFor(logging.DEBUG):
+            safe_url = redact_sensitive_url(f"{self._base_url}{path}?{urlencode(params)}")
+            logger.debug("Shopee API %s %s", method.upper(), safe_url)
+
         response = await self._client.request(
             method=method.upper(),
             url=path,
@@ -147,6 +168,7 @@ class ShopeeClient:
                 error="invalid_json",
                 message=response.text[:300],
                 status_code=response.status_code,
+                secrets_to_redact=secrets,
             ) from exc
 
         error_code = data.get("error") or ""
@@ -157,6 +179,7 @@ class ShopeeClient:
                 request_id=str(data.get("request_id") or ""),
                 status_code=response.status_code,
                 payload=data,
+                secrets_to_redact=secrets,
             )
         return data
 

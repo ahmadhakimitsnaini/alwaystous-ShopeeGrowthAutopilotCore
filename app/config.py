@@ -31,6 +31,7 @@ class Settings(BaseSettings):
 
     # Keamanan
     token_encryption_key: str = ""
+    admin_api_key: str = ""
 
     # Database & Redis
     database_url: str = "sqlite+aiosqlite:///./data/alwaystous.db"

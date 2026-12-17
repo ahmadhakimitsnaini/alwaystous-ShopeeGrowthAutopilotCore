@@ -69,48 +69,48 @@ flowchart TD
 
 _Saran Branch:_ `fix/p0-security-and-token-lock`
 
-- [ ] **T-01: Redaksi `access_token` pada Log HTTP (`AC-1` Hardening)**
+- [x] **T-01: Redaksi `access_token` pada Log HTTP (`AC-1` Hardening)**
   - **Prioritas:** P0 | **Ukuran:** `XS` (1–2 file) | **Dependensi:** `T-00`
   - **File Target:** `app/main.py`, `app/core/shopee_client.py`, `tests/test_security.py`
   - **Sub-task Teknis:**
-    - [ ] Atur level logger `httpx` dan `httpcore` ke `WARNING` secara default agar query string `access_token=...` & `sign=...` tidak tercetak di log `INFO` stdout.
-    - [ ] Tambahkan helper sanitasi URL (masking `access_token` dan `sign`) bila perlu mencatat log panggilan API di mode debug.
-    - [ ] Pastikan `ShopeeAPIError` tidak menyertakan nilai `access_token` atau `partner_key` di pesan exception.
+    - [x] Atur level logger `httpx` dan `httpcore` ke `WARNING` secara default agar query string `access_token=...` & `sign=...` tidak tercetak di log `INFO` stdout.
+    - [x] Tambahkan helper sanitasi URL (masking `access_token` dan `sign`) bila perlu mencatat log panggilan API di mode debug.
+    - [x] Pastikan `ShopeeAPIError` tidak menyertakan nilai `access_token` atau `partner_key` di pesan exception.
   - **Acceptance Criteria (`AC-1`):**
-    - [ ] Tidak ada substring `access_token=` mentah yang muncul pada stdout/log aplikasi saat panggilan Shop API berjalan.
+    - [x] Tidak ada substring `access_token=` mentah yang muncul pada stdout/log aplikasi saat panggilan Shop API berjalan.
   - **Verifikasi:** `.venv/bin/pytest -v tests/test_security.py` + cek log manual saat memanggil `/api/boost/run`.
 
-- [ ] **T-02: Proteksi `X-API-Key` untuk Endpoint Admin (`AC-5`)**
+- [x] **T-02: Proteksi `X-API-Key` untuk Endpoint Admin (`AC-5`)**
   - **Prioritas:** P0 | **Ukuran:** `S` (3 file) | **Dependensi:** `T-01`
   - **File Target:** `app/config.py`, `app/core/security.py`, `app/main.py`, `app/core/webhook_router.py`, `.env.example`, `tests/test_core_and_modules.py`
   - **Sub-task Teknis:**
-    - [ ] Tambahkan `admin_api_key: str = ""` di `Settings` (`app/config.py`) dan placeholder `ADMIN_API_KEY=` di `.env.example`.
-    - [ ] Buat dependency FastAPI `require_admin_api_key` menggunakan `hmac.compare_digest` terhadap header `X-API-Key`.
-    - [ ] Pasang dependency pada `/api/*` (`/api/hpp`, `/api/profit/summary`, `/api/boost/run`, `/api/promo/evaluate`, `/api/promo/stop`) dan `/oauth/authorize-url`.
-    - [ ] Biarkan `/health`, `/oauth/callback`, dan `/webhooks/shopee` tetap dapat diakses publik sesuai kontrak Shopee.
-    - [ ] Tulis unit/integration test untuk kasus: tanpa header (`401`), kunci salah (`401`), dan kunci valid (`200`).
+    - [x] Tambahkan `admin_api_key: str = ""` di `Settings` (`app/config.py`) dan placeholder `ADMIN_API_KEY=` di `.env.example`.
+    - [x] Buat dependency FastAPI `require_admin_api_key` menggunakan `hmac.compare_digest` terhadap header `X-API-Key`.
+    - [x] Pasang dependency pada `/api/*` (`/api/hpp`, `/api/profit/summary`, `/api/boost/run`, `/api/promo/evaluate`, `/api/promo/stop`) dan `/oauth/authorize-url`.
+    - [x] Biarkan `/health`, `/oauth/callback`, dan `/webhooks/shopee` tetap dapat diakses publik sesuai kontrak Shopee.
+    - [x] Tulis unit/integration test untuk kasus: tanpa header (`401`), kunci salah (`401`), dan kunci valid (`200`).
   - **Acceptance Criteria (`AC-5`):**
-    - [ ] Seluruh endpoint admin menolak request tanpa `X-API-Key` yang valid dengan HTTP `401`.
-    - [ ] Endpoint publik (`/health`, `/oauth/callback`, `/webhooks/shopee`) tetap bekerja normal tanpa `X-API-Key`.
+    - [x] Seluruh endpoint admin menolak request tanpa `X-API-Key` yang valid dengan HTTP `401`.
+    - [x] Endpoint publik (`/health`, `/oauth/callback`, `/webhooks/shopee`) tetap bekerja normal tanpa `X-API-Key`.
   - **Verifikasi:** `.venv/bin/pytest -v -k "api_key or webhook"`.
 
-- [ ] **T-03: Redis Distributed Lock pada `TokenManager` (`AC-2`)**
+- [x] **T-03: Redis Distributed Lock pada `TokenManager` (`AC-2`)**
   - **Prioritas:** P0 | **Ukuran:** `S` (2–3 file) | **Dependensi:** `T-02`
   - **File Target:** `app/core/token_manager.py`, `tests/test_core_and_modules.py`
   - **Sub-task Teknis:**
-    - [ ] Tambahkan _async context manager_ `_acquire_refresh_lock(shop_id)` di `TokenManager`: gunakan `redis.asyncio` lock (`lock:shopee:token:{shop_id}`, TTL 30 detik) ketika `settings.use_redis_queue=True`, dan otomatis fallback ke `asyncio.Lock` lokal saat mode lokal tanpa Redis.
-    - [ ] Pastikan setelah lock diperoleh, `TokenManager` membaca ulang record `ShopCredential` dari DB (_double-checked locking_) agar proses kedua memakai token yang baru di-refresh proses pertama.
-    - [ ] Tulis test simulasi 2 coroutine paralel meminta token kadaluarsa secara bersamaan dan verifikasi endpoint `refresh_access_token` hanya terpanggil **1 kali**.
+    - [x] Tambahkan _async context manager_ `_acquire_refresh_lock(shop_id)` di `TokenManager`: gunakan `redis.asyncio` lock (`lock:shopee:token:{shop_id}`, TTL 30 detik) ketika `settings.use_redis_queue=True`, dan otomatis fallback ke `asyncio.Lock` lokal saat mode lokal tanpa Redis.
+    - [x] Pastikan setelah lock diperoleh, `TokenManager` membaca ulang record `ShopCredential` dari DB (_double-checked locking_) agar proses kedua memakai token yang baru di-refresh proses pertama.
+    - [x] Tulis test simulasi 2 coroutine paralel meminta token kadaluarsa secara bersamaan dan verifikasi endpoint `refresh_access_token` hanya terpanggil **1 kali**.
   - **Acceptance Criteria (`AC-2`):**
-    - [ ] Pemanggilan paralel `get_valid_access_token()` saat token hampir kadaluarsa hanya mengeksekusi 1 kali request refresh ke Shopee.
-    - [ ] Sistem tetap berjalan mulus tanpa error jika Redis tidak aktif pada mode `USE_REDIS_QUEUE=false`.
+    - [x] Pemanggilan paralel `get_valid_access_token()` saat token hampir kadaluarsa hanya mengeksekusi 1 kali request refresh ke Shopee.
+    - [x] Sistem tetap berjalan mulus tanpa error jika Redis tidak aktif pada mode `USE_REDIS_QUEUE=false`.
   - **Verifikasi:** `.venv/bin/pytest -v -k "token_manager"`.
 
 > **Checkpoint 1 (Akhir Sprint 1):**
 >
-> - [ ] `pytest -v` lulus 100% dan GitHub Actions CI hijau.
-> - [ ] Endpoint admin aman dengan `X-API-Key`, log bebas `access_token`, dan lock refresh token teruji paralel.
-> - [ ] Branch `fix/p0-security-and-token-lock` sudah di-push dan di-merge `--no-ff` ke `main`.
+> - [x] `pytest -v` lulus 100% dan GitHub Actions CI hijau.
+> - [x] Endpoint admin aman dengan `X-API-Key`, log bebas `access_token`, dan lock refresh token teruji paralel.
+> - [x] Branch `fix/p0-security-and-token-lock` sudah di-push dan di-merge `--no-ff` ke `main`.
 
 ---
 
