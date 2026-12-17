@@ -207,13 +207,13 @@ _Saran Branch:_ `chore/p1-alembic-and-production-readiness`
   - **Prioritas:** P0 (sebelum Go-Live) | **Ukuran:** `S` (1–2 file bila ada penyesuaian payload Shopee) | **Dependensi:** `T-06`, `T-08`
   - **File Target:** `app/modules/profit_radar.py`, `app/modules/reactive_promo.py`, `app/modules/webhook_processor.py`
   - **Sub-task Teknis:**
-    - [ ] Aktifkan toggle Push **Order Status Update (`code=3`)** di Console Shopee Sandbox.
-    - [ ] Buat 1 _Test Order_ untuk produk uji `NORMAL` di Sandbox dan pastikan webhook diterima (`200 OK`), memicu `get_order_detail` + `get_escrow_detail`, dan menyimpan laba bersih ke `order_profit_records`.
-    - [ ] Uji `POST /api/promo/evaluate?force_activate=true` (atau via tombol Telegram) untuk memverifikasi `v2.voucher.add_voucher` di Sandbox, lalu hentikan dengan `POST /api/promo/stop` (`/promo_off`) untuk memverifikasi `v2.voucher.end_voucher`.
-    - [ ] Sesuaikan parser bila ada perbedaan struktur field respons nyata Shopee Sandbox (lalu tambah regression test-nya).
+    - [x] Aktifkan toggle Push **Order Status Update (`code=3`)** di Console Shopee Sandbox (terverifikasi webhook masuk `200 OK`).
+    - [ ] Buat 1 _Test Order_ nyata untuk produk uji `NORMAL` (`shop_id=228063536`) di Sandbox dan pastikan webhook diterima (`200 OK`), memicu `get_order_detail` + `get_escrow_detail`, dan menyimpan laba bersih ke `order_profit_records`.
+    - [x] Uji `POST /api/promo/evaluate?force_activate=true` (atau via tombol Telegram) untuk memverifikasi `v2.voucher.add_voucher` di Sandbox, lalu hentikan dengan `POST /api/promo/stop` (`/promo_off`) untuk memverifikasi `v2.voucher.end_voucher` & `v2.voucher.delete_voucher`.
+    - [x] Sesuaikan parser/payload bila ada perbedaan struktur field respons nyata Shopee Sandbox (lalu tambah regression test-nya): `voucher_code` maks. 5 karakter, diskon persentase minimal `10%`, dan fallback `delete_voucher` untuk voucher *upcoming*.
   - **Acceptance Criteria (`AC-7`, `AC-8`, `AC-9`):**
     - [ ] 1 _Test Order_ Sandbox tercatat di `order_profit_records` dengan nilai `gross`, `escrow`, `hpp`, dan `net_profit` yang cocok dengan Seller Centre Sandbox.
-    - [ ] Siklus buat → hentikan micro-voucher berhasil `200 OK` di Shopee Sandbox.
+    - [x] Siklus buat → hentikan micro-voucher berhasil `200 OK` di Shopee Sandbox.
   - **Verifikasi:** Log server + query DB `order_profit_records` & `promo_runs` + `pytest -v`.
 
 - [ ] **T-10: Uji Stack Produksi Docker Compose & Checklist Go-Live VPS**

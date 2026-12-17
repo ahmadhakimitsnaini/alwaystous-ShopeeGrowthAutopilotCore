@@ -147,12 +147,18 @@ async def sync_shop_products(
         access_token=access_token,
         shop_id=target_shop_id,
     )
+    existing_db_ids = [
+        int(i)
+        for i in (await session.execute(select(ProductHPP.item_id))).scalars().all()
+        if int(i) > 0
+    ]
     all_ids = list(
         dict.fromkeys(
             [
                 *discovered_ids,
                 *(extra_item_ids or []),
                 *settings.boost_item_id_list,
+                *existing_db_ids,
             ]
         )
     )

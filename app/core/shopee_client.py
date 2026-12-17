@@ -361,6 +361,20 @@ class ShopeeClient:
             json_body={"voucher_id": voucher_id},
         )
 
+    async def delete_voucher(
+        self,
+        access_token: str,
+        shop_id: int,
+        voucher_id: int,
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "POST",
+            "/api/v2/voucher/delete_voucher",
+            access_token=access_token,
+            shop_id=shop_id,
+            json_body={"voucher_id": voucher_id},
+        )
+
     # --- Media, Category, Logistics & Product Publishing Endpoints ---
     async def upload_image(
         self,

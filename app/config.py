@@ -50,7 +50,7 @@ class Settings(BaseSettings):
     min_safe_margin_pct: float = Field(default=15.0, ge=0.0, le=95.0)
     cold_shop_hours: int = Field(default=36, ge=1)
     reactive_promo_auto_activate: bool = False
-    reactive_promo_default_discount_pct: float = Field(default=5.0, ge=1.0, le=50.0)
+    reactive_promo_default_discount_pct: float = Field(default=10.0, ge=1.0, le=50.0)
     reactive_promo_min_basket_idr: int = Field(default=50000, ge=0)
     reactive_promo_duration_hours: int = Field(default=4, ge=1, le=72)
 
