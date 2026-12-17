@@ -9,6 +9,7 @@ from arq import cron
 from arq.connections import RedisSettings
 
 from app.config import get_settings
+from app.core.security import configure_http_logging
 from app.core.shopee_client import ShopeeClient
 from app.core.token_manager import TokenManager
 from app.db.session import get_session_factory, init_db
@@ -22,6 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 async def startup(ctx: dict[str, Any]) -> None:
+    configure_http_logging()
     await init_db()
     logger.info("ARQ Worker siap menjalankan tugas Shopee Growth Autopilot.")
 

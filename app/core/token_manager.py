@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Any, Optional
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,7 +17,9 @@ from app.core.security import TokenCipher
 from app.core.shopee_client import ShopeeClient
 from app.db.models import ShopCredential
 
+logger = logging.getLogger(__name__)
 REFRESH_BUFFER_SECONDS = 900  # Refresh otomatis 15 menit sebelum kadaluarsa
+TOKEN_REFRESH_LOCK_TTL_SECONDS = 30
 
 
 class TokenNotFoundError(RuntimeError):
@@ -31,10 +36,12 @@ class TokenManager:
         settings: Settings,
         client: ShopeeClient,
         cipher: Optional[TokenCipher] = None,
+        redis_client: Optional[Any] = None,
     ) -> None:
         self.settings = settings
         self.client = client
         self.cipher = cipher or TokenCipher(settings.token_encryption_key)
+        self._redis_client = redis_client
 
     @classmethod
     def _get_lock(cls, shop_id: int) -> asyncio.Lock:
@@ -43,6 +50,63 @@ class TokenManager:
             lock = asyncio.Lock()
             cls._locks[shop_id] = lock
         return lock
+
+    @asynccontextmanager
+    async def _acquire_refresh_lock(self, shop_id: int) -> AsyncIterator[None]:
+        """Ambil Redis distributed lock saat USE_REDIS_QUEUE=True, atau fallback ke asyncio.Lock."""
+        if not self.settings.use_redis_queue:
+            async with self._get_lock(shop_id):
+                yield
+            return
+
+        created_client = False
+        redis_client = self._redis_client
+        redis_lock = None
+        lock_name = f"lock:shopee:token:{shop_id}"
+
+        try:
+            if redis_client is None:
+                import redis.asyncio as aioredis
+
+                redis_client = aioredis.from_url(self.settings.redis_url)
+                created_client = True
+
+            redis_lock = redis_client.lock(
+                lock_name,
+                timeout=TOKEN_REFRESH_LOCK_TTL_SECONDS,
+                blocking_timeout=TOKEN_REFRESH_LOCK_TTL_SECONDS,
+            )
+            acquired = await redis_lock.acquire(blocking=True)
+            if not acquired:
+                raise TimeoutError(f"Timeout menunggu Redis lock refresh token: {lock_name}")
+        except TimeoutError:
+            if created_client and redis_client is not None:
+                await redis_client.aclose()
+            raise
+        except Exception:
+            logger.warning(
+                "Redis distributed lock tidak tersedia (%s); fallback ke asyncio.Lock lokal.",
+                lock_name,
+                exc_info=True,
+            )
+            if created_client and redis_client is not None:
+                try:
+                    await redis_client.aclose()
+                except Exception:
+                    pass
+            async with self._get_lock(shop_id):
+                yield
+            return
+
+        try:
+            yield
+        finally:
+            try:
+                await redis_lock.release()
+            except Exception:
+                logger.warning("Gagal melepas Redis lock %s (mungkin sudah kedaluwarsa).", lock_name)
+            if created_client and redis_client is not None:
+                await redis_client.aclose()
 
     async def exchange_code(
         self,
@@ -81,9 +145,14 @@ class TokenManager:
         if expires_at - now > timedelta(seconds=REFRESH_BUFFER_SECONDS):
             return self.cipher.decrypt(cred.access_token_enc)
 
-        # Kunci per shop_id untuk mencegah double refresh saat banyak task berjalan bersamaan
-        async with self._get_lock(shop_id):
-            await session.refresh(cred)
+        # Kunci per shop_id (Redis distributed lock / asyncio.Lock) + double-checked locking
+        async with self._acquire_refresh_lock(shop_id):
+            session.expire_all()
+            cred = await self._fetch_credential(session, shop_id)
+            if cred is None:
+                raise TokenNotFoundError(
+                    f"Token OAuth untuk shop_id={shop_id} belum ditemukan."
+                )
             now = datetime.now(timezone.utc)
             expires_at = self._ensure_utc(cred.access_token_expires_at)
             if expires_at - now > timedelta(seconds=REFRESH_BUFFER_SECONDS):
