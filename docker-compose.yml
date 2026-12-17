@@ -34,11 +34,17 @@ services:
       DATABASE_URL: postgresql+asyncpg://alwaystous:${POSTGRES_PASSWORD:-alwaystous_dev_secret}@postgres:5432/alwaystous
       REDIS_URL: redis://redis:6379/0
       USE_REDIS_QUEUE: "true"
+      RUN_MIGRATIONS: "true"
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
     ports:
       - "8000:8000"
 
@@ -51,6 +57,7 @@ services:
       DATABASE_URL: postgresql+asyncpg://alwaystous:${POSTGRES_PASSWORD:-alwaystous_dev_secret}@postgres:5432/alwaystous
       REDIS_URL: redis://redis:6379/0
       USE_REDIS_QUEUE: "true"
+      RUN_MIGRATIONS: "false"
     depends_on:
       postgres:
         condition: service_healthy
