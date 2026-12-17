@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
-from app.core.shopee_client import ShopeeClient
+from app.core.shopee_client import ShopeeAPIError, ShopeeClient
 from app.core.token_manager import TokenManager
 from app.db.models import ProductHPP, PromoRun
 from app.modules.profit_radar import get_hours_since_last_order
@@ -163,7 +163,8 @@ async def evaluate_and_maybe_launch_reactive_promo(
 
     starts_at = now + timedelta(minutes=2)
     ends_at = starts_at + timedelta(hours=settings.reactive_promo_duration_hours)
-    voucher_code = f"AT{now.strftime('%m%d%H')}"[:10]
+    # Kontrak Shopee v2.voucher.add_voucher: voucher_code alfanumerik maks. 5 karakter
+    voucher_code = f"A{now.strftime('%H%M')}"[:5]
 
     should_activate_now = force_activate or settings.reactive_promo_auto_activate
     voucher_id: Optional[int] = None
@@ -236,14 +237,43 @@ async def stop_active_promos(
         return []
 
     access_token = await token_manager.get_valid_access_token(session, target_shop_id)
+    now = datetime.now(timezone.utc)
     ended_codes: list[str] = []
     for run in runs:
         if run.voucher_id:
-            await client.end_voucher(
-                access_token=access_token,
-                shop_id=target_shop_id,
-                voucher_id=int(run.voucher_id),
-            )
+            starts_at = run.starts_at
+            if starts_at.tzinfo is None:
+                starts_at = starts_at.replace(tzinfo=timezone.utc)
+            if starts_at > now:
+                # Voucher belum mulai (upcoming) -> Shopee mewajibkan delete_voucher
+                try:
+                    await client.delete_voucher(
+                        access_token=access_token,
+                        shop_id=target_shop_id,
+                        voucher_id=int(run.voucher_id),
+                    )
+                except ShopeeAPIError:
+                    await client.end_voucher(
+                        access_token=access_token,
+                        shop_id=target_shop_id,
+                        voucher_id=int(run.voucher_id),
+                    )
+            else:
+                try:
+                    await client.end_voucher(
+                        access_token=access_token,
+                        shop_id=target_shop_id,
+                        voucher_id=int(run.voucher_id),
+                    )
+                except ShopeeAPIError as exc:
+                    if "end_voucher_status_error" in exc.error:
+                        await client.delete_voucher(
+                            access_token=access_token,
+                            shop_id=target_shop_id,
+                            voucher_id=int(run.voucher_id),
+                        )
+                    else:
+                        raise
         run.status = "ended_manual"
         ended_codes.append(run.voucher_code)
 

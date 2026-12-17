@@ -221,7 +221,7 @@ async def test_reactive_promo_margin_guard_and_emergency_stop(
             )
         if request.url.path == "/api/v2/voucher/add_voucher":
             return httpx.Response(200, json={"response": {"voucher_id": 778899}})
-        if request.url.path == "/api/v2/voucher/end_voucher":
+        if request.url.path in {"/api/v2/voucher/end_voucher", "/api/v2/voucher/delete_voucher"}:
             body = json.loads(request.content.decode())
             ended_vouchers.append(body["voucher_id"])
             return httpx.Response(200, json={"response": {"voucher_id": body["voucher_id"]}})
@@ -242,6 +242,8 @@ async def test_reactive_promo_margin_guard_and_emergency_stop(
     assert ev_active.promo_run is not None
     assert ev_active.promo_run.status == "active"
     assert ev_active.promo_run.voucher_id == 778899
+    assert 1 <= len(ev_active.promo_run.voucher_code) <= 5
+    assert ev_active.promo_run.voucher_code.isalnum()
 
     # Uji tombol darurat /promo_off
     ended_codes = await stop_active_promos(db_session, test_settings, client, tm)
