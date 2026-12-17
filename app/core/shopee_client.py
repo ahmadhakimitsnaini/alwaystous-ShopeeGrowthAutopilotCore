@@ -59,7 +59,6 @@ class ShopeeClient:
         self._client = http_client or httpx.AsyncClient(
             base_url=self._base_url,
             timeout=httpx.Timeout(15.0, connect=5.0),
-            headers={"Content-Type": "application/json"},
         )
 
     async def aclose(self) -> None:
@@ -145,6 +144,8 @@ class ShopeeClient:
         *,
         params: dict[str, Any],
         json_body: Optional[dict[str, Any]] = None,
+        files: Optional[dict[str, Any]] = None,
+        data_body: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]:
         secrets = [
             self.settings.shopee_partner_key,
@@ -155,12 +156,19 @@ class ShopeeClient:
             safe_url = redact_sensitive_url(f"{self._base_url}{path}?{urlencode(params)}")
             logger.debug("Shopee API %s %s", method.upper(), safe_url)
 
-        response = await self._client.request(
-            method=method.upper(),
-            url=path,
-            params=params,
-            json=json_body,
-        )
+        request_kwargs: dict[str, Any] = {
+            "method": method.upper(),
+            "url": path,
+            "params": params,
+        }
+        if files is not None:
+            request_kwargs["files"] = files
+            if data_body is not None:
+                request_kwargs["data"] = data_body
+        elif json_body is not None:
+            request_kwargs["json"] = json_body
+
+        response = await self._client.request(**request_kwargs)
         try:
             data = response.json()
         except ValueError as exc:
@@ -351,4 +359,136 @@ class ShopeeClient:
             access_token=access_token,
             shop_id=shop_id,
             json_body={"voucher_id": voucher_id},
+        )
+
+    # --- Media, Category, Logistics & Product Publishing Endpoints ---
+    async def upload_image(
+        self,
+        image_bytes: bytes,
+        filename: str,
+        *,
+        content_type: str = "image/jpeg",
+        scene: str = "normal",
+    ) -> dict[str, Any]:
+        """Unggah gambar ke Shopee Media Space (Public API multipart/form-data)."""
+        path = "/api/v2/media_space/upload_image"
+        ts = int(time.time())
+        sign = sign_public_request(
+            partner_id=self.settings.shopee_partner_id,
+            partner_key=self.settings.shopee_partner_key,
+            path=path,
+            timestamp=ts,
+        )
+        query = {
+            "partner_id": self.settings.shopee_partner_id,
+            "timestamp": ts,
+            "sign": sign,
+        }
+        return await self._send(
+            "POST",
+            path,
+            params=query,
+            files={"image": (filename, image_bytes, content_type)},
+            data_body={"scene": scene},
+        )
+
+    async def get_category(
+        self,
+        access_token: str,
+        shop_id: int,
+        *,
+        language: str = "id",
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "GET",
+            "/api/v2/product/get_category",
+            access_token=access_token,
+            shop_id=shop_id,
+            params={"language": language},
+        )
+
+    async def get_attributes(
+        self,
+        access_token: str,
+        shop_id: int,
+        *,
+        category_id: int,
+        language: str = "id",
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "GET",
+            "/api/v2/product/get_attributes",
+            access_token=access_token,
+            shop_id=shop_id,
+            params={"category_id": category_id, "language": language},
+        )
+
+    async def get_brand_list(
+        self,
+        access_token: str,
+        shop_id: int,
+        *,
+        category_id: int,
+        offset: int = 0,
+        page_size: int = 100,
+        status: int = 1,
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "GET",
+            "/api/v2/product/get_brand_list",
+            access_token=access_token,
+            shop_id=shop_id,
+            params={
+                "category_id": category_id,
+                "offset": offset,
+                "page_size": page_size,
+                "status": status,
+            },
+        )
+
+    async def get_logistics_channel_list(
+        self,
+        access_token: str,
+        shop_id: int,
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "GET",
+            "/api/v2/logistics/get_channel_list",
+            access_token=access_token,
+            shop_id=shop_id,
+        )
+
+    async def add_item(
+        self,
+        access_token: str,
+        shop_id: int,
+        payload: dict[str, Any],
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "POST",
+            "/api/v2/product/add_item",
+            access_token=access_token,
+            shop_id=shop_id,
+            json_body=payload,
+        )
+
+    async def init_tier_variation(
+        self,
+        access_token: str,
+        shop_id: int,
+        *,
+        item_id: int,
+        tier_variation: list[dict[str, Any]],
+        model: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        return await self.call_shop(
+            "POST",
+            "/api/v2/product/init_tier_variation",
+            access_token=access_token,
+            shop_id=shop_id,
+            json_body={
+                "item_id": item_id,
+                "tier_variation": tier_variation,
+                "model": model,
+            },
         )

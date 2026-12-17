@@ -5,6 +5,11 @@ Seluruh perubahan penting pada **AlwaysToUs — Shopee Growth Autopilot Core** d
 ## [Unreleased]
 
 ### Added
+- **Automated Product Publisher (`app/modules/product_publisher.py`):**
+  - Wrapper Shopee API v2 untuk `upload_image`, `get_category`, `get_attributes`, `get_brand_list`, `get_logistics_channel_list`, `add_item`, dan `init_tier_variation`.
+  - Validasi *magic bytes* gambar (JPEG/PNG/WEBP, maks. 2 MB), proteksi *path traversal*, *Margin Guard*, template kategori (`config/product_templates.example.json`), dukungan varian, default status aman `UNLIST`, dan penyimpanan HPP otomatis ke `product_hpp`.
+  - Endpoint terproteksi `X-API-Key`: `GET /api/products/publish-metadata`, `POST /api/products/publish`, dan `POST /api/products/publish-csv`.
+  - Alur upload foto interaktif via Telegram Bot (`/upload_help` & foto dengan caption `/upload ...`) dengan preview & *Inline Keyboard* `[Upload Draf (UNLIST)]` / `[Upload & Tayangkan]` / `[Batal]`.
 - **Alembic Database Migrations (`T-08`):** Konfigurasi async Alembic (`alembic.ini`, `alembic/env.py`) dan migrasi awal `0001_initial_phase1` untuk seluruh 6 tabel Fase 1 (kompatibel SQLite async & PostgreSQL 16).
 - **Production Readiness (`T-10`):** Entrypoint container `scripts/entrypoint.sh` untuk menjalankan `alembic upgrade head` otomatis pada service `api`, healthcheck container API di `docker-compose.yml`, serta panduan go-live VPS di `docs/DEPLOYMENT.md`.
 - **Telegram Interactive Controls (`T-06`, `T-07`):**

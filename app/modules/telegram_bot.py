@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import io
 import logging
+import secrets
 from typing import Any, Optional
 
 import httpx
@@ -16,6 +18,14 @@ from app.core.token_manager import TokenManager
 from app.db.session import get_session_factory
 from app.modules.boost_scheduler import run_auto_boost
 from app.modules.catalog_sync import sync_shop_products
+from app.modules.product_publisher import (
+    ProductPublishInput,
+    ProductPublishValidationError,
+    ProductTierInput,
+    ProductVariantInput,
+    publish_single_product,
+    validate_product_margin,
+)
 from app.modules.profit_radar import get_profit_summary, upsert_product_hpp
 from app.modules.reactive_promo import (
     activate_recommended_promo,
@@ -63,6 +73,117 @@ def build_promo_approval_markup_dict(promo_run_id: int) -> dict[str, Any]:
     }
 
 
+def build_upload_confirm_keyboard(draft_token: str) -> InlineKeyboardMarkup:
+    """Bangun Inline Keyboard konfirmasi upload produk baru (default aman UNLIST)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📝 Upload Draf (UNLIST)",
+                    callback_data=f"upload:unlist:{draft_token}",
+                ),
+                InlineKeyboardButton(
+                    text="🚀 Upload & Tayangkan",
+                    callback_data=f"upload:normal:{draft_token}",
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Batal",
+                    callback_data=f"upload:cancel:{draft_token}",
+                ),
+            ],
+        ]
+    )
+
+
+def parse_telegram_upload_caption(caption: str) -> ProductPublishInput:
+    """Parse caption foto Telegram format:
+    Baris 1: /upload <hpp> <harga_jual> <stok> <berat_kg> <nama_produk>
+    Baris opsional:
+      deskripsi: ...
+      varian: S,M,L
+      template: fashion_kaos
+      kategori: 100352
+      sku: KAOS-01
+    """
+    lines = [ln.strip() for ln in (caption or "").splitlines() if ln.strip()]
+    if not lines:
+        raise ProductPublishValidationError("Caption /upload kosong.")
+
+    header_parts = lines[0].split(maxsplit=5)
+    if len(header_parts) < 6 or not header_parts[0].lower().startswith("/upload"):
+        raise ProductPublishValidationError(
+            "Format: /upload <hpp> <harga_jual> <stok> <berat_kg> <nama_produk>"
+        )
+
+    try:
+        hpp_idr = float(header_parts[1])
+        selling_price_idr = float(header_parts[2])
+        stock = int(header_parts[3])
+        weight_kg = float(header_parts[4])
+    except ValueError as exc:
+        raise ProductPublishValidationError(
+            "Pastikan hpp, harga_jual, stok, dan berat_kg berupa angka valid."
+        ) from exc
+
+    product_name = header_parts[5].strip()
+    description = f"{product_name} - Produk original AlwaysToUs siap kirim."
+    template_key = ""
+    sku_code = ""
+    category_id: Optional[int] = None
+    variant_options: list[str] = []
+
+    for extra_line in lines[1:]:
+        if ":" not in extra_line:
+            continue
+        key, val = extra_line.split(":", 1)
+        key = key.strip().lower()
+        val = val.strip()
+        if not val:
+            continue
+        if key in {"deskripsi", "desc", "description"}:
+            description = val
+        elif key in {"template", "tpl"}:
+            template_key = val
+        elif key in {"sku", "sku_code"}:
+            sku_code = val
+        elif key in {"kategori", "category", "category_id"} and val.isdigit():
+            category_id = int(val)
+        elif key in {"varian", "variant", "ukuran"}:
+            variant_options = [v.strip() for v in val.split(",") if v.strip()]
+
+    tiers: list[ProductTierInput] = []
+    variants: list[ProductVariantInput] = []
+    if variant_options:
+        tiers.append(ProductTierInput(name="Varian", options=variant_options))
+        for opt in variant_options:
+            variants.append(
+                ProductVariantInput(
+                    tier_values=[opt],
+                    sku_code=f"{sku_code}-{opt}".strip("-"),
+                    hpp_idr=hpp_idr,
+                    selling_price_idr=selling_price_idr,
+                    stock=stock,
+                )
+            )
+
+    return ProductPublishInput(
+        product_name=product_name,
+        description=description,
+        hpp_idr=hpp_idr,
+        selling_price_idr=selling_price_idr,
+        stock=stock,
+        weight_kg=weight_kg,
+        category_id=category_id,
+        template_key=template_key,
+        sku_code=sku_code,
+        item_status="UNLIST",
+        tiers=tiers,
+        variants=variants,
+    )
+
+
 class TelegramNotifier:
     """Pengirim pesan satu arah ringan via Telegram Bot HTTP API."""
 
@@ -106,6 +227,7 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
     dp = Dispatcher()
     router = Router()
     admin_chat_id = settings.telegram_admin_chat_id.strip()
+    pending_uploads: dict[str, tuple[str, ProductPublishInput]] = {}
 
     def _is_admin_chat_id(chat_id: Optional[int]) -> bool:
         if not admin_chat_id:
@@ -124,6 +246,7 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
             "Perintah tersedia:\n"
             "• /status — Cek status token OAuth & koneksi toko\n"
             "• /sync_products — Tarik daftar SKU Shopee ke tabel HPP\n"
+            "• /upload_help — Panduan upload produk baru langsung dari foto Telegram\n"
             "• /boost — Jalankan Auto-Boost 5 SKU sekarang\n"
             "• /profit [hari] — Ringkasan omzet & laba bersih (default 1 hari)\n"
             "• /hpp &lt;item_id&gt; &lt;hpp&gt; &lt;harga_jual&gt; &lt;nama&gt; — Simpan HPP produk\n"
@@ -131,6 +254,153 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
             "• /promo_off — Tombol darurat hentikan semua promo reaktif aktif",
             parse_mode="HTML",
         )
+
+    @router.message(Command("upload_help"))
+    async def cmd_upload_help(message: Message) -> None:
+        if not _is_admin(message):
+            return
+        await message.answer(
+            "<b>Panduan Upload Produk Baru via Telegram</b>\n\n"
+            "Kirim <b>Foto Produk</b> dengan caption:\n"
+            "<code>/upload &lt;hpp&gt; &lt;harga_jual&gt; &lt;stok&gt; &lt;berat_kg&gt; &lt;nama_produk&gt;</code>\n\n"
+            "Baris opsional di bawahnya:\n"
+            "<code>deskripsi: Kaos katun combed 30s adem</code>\n"
+            "<code>varian: S,M,L,XL</code>\n"
+            "<code>template: fashion_kaos</code>\n"
+            "<code>kategori: 100352</code>\n\n"
+            "Bot akan mengecek <b>Margin Guard</b> lalu menampilkan tombol konfirmasi "
+            "<b>Upload Draf (UNLIST)</b> atau <b>Tayangkan (NORMAL)</b>.",
+            parse_mode="HTML",
+        )
+
+    @router.message(F.photo, F.caption.startswith("/upload"))
+    async def handle_photo_upload_draft(message: Message) -> None:
+        if not _is_admin(message):
+            return
+        try:
+            draft = parse_telegram_upload_caption(message.caption or "")
+        except Exception as exc:
+            await message.answer(
+                f"Format upload belum valid: <code>{exc}</code>\nGunakan /upload_help untuk contoh.",
+                parse_mode="HTML",
+            )
+            return
+
+        is_safe, est_margin = validate_product_margin(
+            hpp_idr=draft.hpp_idr,
+            selling_price_idr=draft.selling_price_idr,
+            min_safe_margin_pct=settings.min_safe_margin_pct,
+        )
+        if not is_safe:
+            await message.answer(
+                f"🛑 <b>Ditolak Margin Guard</b>\n"
+                f"Produk: <b>{draft.product_name}</b>\n"
+                f"Estimasi margin bersih: <b>{est_margin}%</b> "
+                f"(di bawah batas aman {settings.min_safe_margin_pct}%).\n"
+                "Naikkan harga jual sebelum mengunggah produk.",
+                parse_mode="HTML",
+            )
+            return
+
+        file_id = message.photo[-1].file_id
+        token = secrets.token_hex(5)
+        pending_uploads[token] = (file_id, draft)
+
+        variant_info = (
+            f"\nVarian: <code>{', '.join(draft.tiers[0].options)}</code>"
+            if draft.tiers
+            else ""
+        )
+        await message.answer(
+            f"📦 <b>Preview Upload Produk Baru</b>\n"
+            f"Nama: <b>{draft.product_name}</b>\n"
+            f"HPP: Rp{draft.hpp_idr:,.0f} | Harga Jual: <b>Rp{draft.selling_price_idr:,.0f}</b>\n"
+            f"Est. Margin Bersih: <b>{est_margin}%</b>\n"
+            f"Stok: {draft.stock} | Berat: {draft.weight_kg} kg"
+            f"{variant_info}\n\n"
+            "Pilih mode publikasi:",
+            parse_mode="HTML",
+            reply_markup=build_upload_confirm_keyboard(token),
+        )
+
+    @router.callback_query(F.data.startswith("upload:"))
+    async def cb_upload_confirm(callback: CallbackQuery) -> None:
+        chat_id = (
+            callback.message.chat.id
+            if callback.message and callback.message.chat
+            else (callback.from_user.id if callback.from_user else None)
+        )
+        if not _is_admin_chat_id(chat_id):
+            return
+
+        parts = (callback.data or "").split(":")
+        if len(parts) != 3 or parts[1] not in {"unlist", "normal", "cancel"}:
+            await callback.answer("Aksi upload tidak valid.", show_alert=True)
+            return
+
+        action, token = parts[1], parts[2]
+        entry = pending_uploads.pop(token, None)
+        if entry is None:
+            await callback.answer("Draft upload sudah diproses atau kedaluwarsa.", show_alert=True)
+            return
+
+        if action == "cancel":
+            if callback.message is not None:
+                await callback.message.edit_text(
+                    "❌ Upload produk dibatalkan.",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            await callback.answer("Dibatalkan.")
+            return
+
+        file_id, draft = entry
+        draft = draft.model_copy(
+            update={"item_status": "NORMAL" if action == "normal" else "UNLIST"}
+        )
+
+        buf = io.BytesIO()
+        factory = get_session_factory()
+        client = ShopeeClient(settings)
+        try:
+            if callback.bot is None:
+                raise RuntimeError("Instance bot tidak tersedia untuk mengunduh foto.")
+            await callback.bot.download(file_id, destination=buf)
+            img_bytes = buf.getvalue()
+
+            async with factory() as session:
+                tm = TokenManager(settings, client)
+                res = await publish_single_product(
+                    session,
+                    settings,
+                    client,
+                    tm,
+                    draft,
+                    image_blobs=[(f"{token}.jpg", img_bytes)],
+                )
+
+            if callback.message is not None:
+                await callback.message.edit_text(
+                    f"✅ <b>Produk Berhasil Di-upload ke Shopee</b>\n"
+                    f"Nama: <b>{res.product_name}</b>\n"
+                    f"Item ID: <code>{res.item_id}</code>\n"
+                    f"Status: <b>{res.item_status}</b>\n"
+                    f"Est. Margin Bersih: <b>{res.estimated_margin_pct}%</b>\n"
+                    f"HPP tersimpan otomatis: {res.hpp_saved_count} record",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            await callback.answer("Produk berhasil di-upload!")
+        except Exception as exc:
+            if callback.message is not None:
+                await callback.message.edit_text(
+                    f"⚠️ Gagal upload produk: <code>{exc}</code>",
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            await callback.answer("Upload gagal.", show_alert=True)
+        finally:
+            await client.aclose()
 
     @router.message(Command("sync_products"))
     async def cmd_sync_products(message: Message) -> None:

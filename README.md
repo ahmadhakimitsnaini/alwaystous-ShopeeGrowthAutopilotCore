@@ -12,7 +12,9 @@ Sistem backend modular untuk mengintegrasikan **Shopee Open Platform API v2** de
   - `boost_scheduler.py`: Auto-Boost hingga 5 SKU unggulan setiap 4 jam (`v2.product.boost_item`).
   - `profit_radar.py`: Sinkronisasi pesanan (`Order` + `Escrow`) terhadap tabel HPP modal untuk menghitung laba bersih & margin riil per transaksi.
   - `reactive_promo.py`: Deteksi toko "dingin" (24–48 jam tanpa order) + rekomendasi/aktivasi *micro-voucher* sesuai batas margin aman + tombol darurat `/promo_off`.
-  - `telegram_bot.py`: Notifikasi instan & perintah interaktif (`/status`, `/boost`, `/profit`, `/hpp`, `/promo_check`, `/promo_off`).
+  - `catalog_sync.py`: Sinkronisasi katalog produk otomatis (tanpa menimpa HPP lama) & peringatan stok menipis (*Low-Stock Alert*).
+  - `product_publisher.py`: Otomatisasi upload produk baru ke Shopee (default aman `UNLIST` / draf, dukungan varian, *Margin Guard*, template kategori, batch CSV, & auto-simpan HPP).
+  - `telegram_bot.py`: Notifikasi instan & perintah interaktif (`/status`, `/sync_products`, `/upload_help`, `/boost`, `/profit`, `/hpp`, `/promo_check`, `/promo_off`, serta upload foto langsung dengan konfirmasi *Inline Keyboard*).
 - **Siap Fase 2 & Fase 3:** Struktur modul sudah disiapkan untuk menempelkan `experiment_lab.py` (Fase 2) dan `ai_concierge.py` (Fase 3) tanpa mengubah inti integrasi.
 
 ---
@@ -45,6 +47,7 @@ Atau jalankan server FastAPI saja (mode pengembangan dengan auto-reload):
 - OAuth callback (publik): `http://127.0.0.1:8000/oauth/callback`
 - Shopee Webhook (publik, verifikasi HMAC): `POST http://127.0.0.1:8000/webhooks/shopee`
 - Sync katalog & stok menipis (wajib header `X-API-Key`): `POST /api/products/sync`, `GET /api/products/low-stock`
+- Otomatisasi upload produk baru (wajib header `X-API-Key`): `GET /api/products/publish-metadata`, `POST /api/products/publish`, `POST /api/products/publish-csv` (salin `config/product_templates.example.json` → `config/product_templates.json` untuk template kategori)
 - Swagger API Docs: `http://127.0.0.1:8000/docs`
 
 ### 3. Ekspos HTTPS Lokal untuk Sandbox Webhook

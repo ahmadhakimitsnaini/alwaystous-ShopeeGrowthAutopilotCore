@@ -20,6 +20,14 @@ from app.db.models import ProductHPP
 from app.db.session import get_db_session, init_db
 from app.modules.boost_scheduler import run_auto_boost
 from app.modules.catalog_sync import check_low_stock_items, sync_shop_products
+from app.modules.product_publisher import (
+    ProductPublishInput,
+    ProductPublishValidationError,
+    fetch_publish_metadata,
+    publish_products_from_csv,
+    publish_single_product,
+    resolve_safe_local_path,
+)
 from app.modules.profit_radar import get_profit_summary, upsert_product_hpp
 from app.modules.reactive_promo import (
     evaluate_and_maybe_launch_reactive_promo,
@@ -48,6 +56,11 @@ class HPPInput(BaseModel):
     selling_price_idr: float = Field(default=0.0, ge=0)
     boost_priority: int = 0
     boost_enabled: bool = True
+
+
+class BatchCSVPublishInput(BaseModel):
+    csv_text: str = ""
+    csv_path: str = ""
 
 
 def create_app() -> FastAPI:
@@ -233,6 +246,97 @@ def create_app() -> FastAPI:
                 "threshold": cfg.low_stock_threshold,
                 "low_stock_items": [item.__dict__ for item in items],
             }
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.get(
+        "/api/products/publish-metadata",
+        tags=["Product Publisher"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
+    async def get_publish_metadata(
+        category_id: int = 0,
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            return await fetch_publish_metadata(
+                session,
+                cfg,
+                client,
+                tm,
+                category_id=category_id or None,
+            )
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post(
+        "/api/products/publish",
+        tags=["Product Publisher"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
+    async def publish_product(
+        body: ProductPublishInput,
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            result = await publish_single_product(session, cfg, client, tm, body)
+            return result.__dict__
+        except ProductPublishValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post(
+        "/api/products/publish-csv",
+        tags=["Product Publisher"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
+    async def publish_products_batch_csv(
+        body: BatchCSVPublishInput,
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        from app.config import PROJECT_ROOT
+
+        csv_content = body.csv_text.strip()
+        if not csv_content and body.csv_path.strip():
+            try:
+                safe_csv = resolve_safe_local_path(body.csv_path.strip(), PROJECT_ROOT)
+                csv_content = safe_csv.read_text(encoding="utf-8")
+            except ProductPublishValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if not csv_content:
+            raise HTTPException(
+                status_code=422,
+                detail="Sertakan csv_text atau csv_path lokal yang valid.",
+            )
+
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            result = await publish_products_from_csv(
+                session,
+                cfg,
+                client,
+                tm,
+                csv_text=csv_content,
+            )
+            return result.__dict__
+        except ProductPublishValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except (TokenNotFoundError, ShopeeAPIError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:
