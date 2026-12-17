@@ -15,7 +15,7 @@ from aiogram.methods import (
     SendMessage,
     TelegramMethod,
 )
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
+from aiogram.types import CallbackQuery, Chat, Message, PhotoSize, Update, User
 from cryptography.fernet import Fernet
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
@@ -23,6 +23,7 @@ from app.config import Settings
 from app.db.models import Base, OrderProfitRecord, ProductHPP, PromoRun
 from app.modules import telegram_bot
 from app.modules.catalog_sync import CatalogSyncResult
+from app.modules.product_publisher import ProductPublishResult
 from app.modules.reactive_promo import PromoActionResult, PromoEvaluation
 
 
@@ -301,6 +302,123 @@ async def test_admin_commands_help_hpp_profit_sync_and_promo_flow(
     rec_session.calls.clear()
     await dp.feed_update(bot, _make_message_update(admin_id, "/promo_off", update_id=9))
     assert "AT121801" in rec_session.calls[-1].text
+
+    await bot.session.close()
+    await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_telegram_photo_upload_preview_and_confirm_flow(
+    bot_settings: Settings,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db_file = tmp_path / "tg_upload.db"
+    engine = create_async_engine(f"sqlite+aiosqlite:///{db_file}", future=True)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    monkeypatch.setattr(telegram_bot, "get_session_factory", lambda: factory)
+
+    published_calls: list[tuple[str, str]] = []
+
+    async def _fake_publish(session, settings, client, tm, draft, **kwargs) -> ProductPublishResult:
+        published_calls.append((draft.product_name, draft.item_status))
+        return ProductPublishResult(
+            shop_id=555001,
+            item_id=990011,
+            item_status=draft.item_status,
+            product_name=draft.product_name,
+            image_ids=["img_tg_1"],
+            model_ids=[],
+            estimated_margin_pct=41.5,
+            hpp_saved_count=1,
+        )
+
+    monkeypatch.setattr(telegram_bot, "publish_single_product", _fake_publish)
+
+    rec_session = _RecordingTelegramSession()
+    bot = Bot(token=bot_settings.telegram_bot_token, session=rec_session)
+
+    async def _fake_download(file_id: str, destination=None, **kwargs):
+        if destination is not None:
+            destination.write(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
+        return destination
+
+    monkeypatch.setattr(bot, "download", _fake_download)
+
+    dp = telegram_bot.build_telegram_dispatcher(bot_settings)
+    admin_id = int(bot_settings.telegram_admin_chat_id)
+
+    def _photo_update(chat_id: int, caption: str, update_id: int) -> Update:
+        return Update(
+            update_id=update_id,
+            message=Message(
+                message_id=update_id,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=chat_id, type="private"),
+                from_user=User(id=chat_id, is_bot=False, first_name="Admin"),
+                photo=[
+                    PhotoSize(
+                        file_id="file_id_hi_res",
+                        file_unique_id="uniq_1",
+                        width=800,
+                        height=800,
+                    )
+                ],
+                caption=caption,
+            ),
+        )
+
+    # 1. Non-admin kirim foto /upload -> diabaikan tanpa balasan
+    await dp.feed_update(
+        bot,
+        _photo_update(111222, "/upload 40000 95000 10 0.25 Kaos Tes NonAdmin", update_id=20),
+    )
+    assert rec_session.calls == []
+
+    # 2. Admin kirim foto dengan margin terlalu tipis -> ditolak Margin Guard tanpa tombol upload
+    await dp.feed_update(
+        bot,
+        _photo_update(admin_id, "/upload 85000 95000 10 0.25 Kaos Margin Tipis", update_id=21),
+    )
+    assert "Ditolak Margin Guard" in rec_session.calls[-1].text
+    assert rec_session.calls[-1].reply_markup is None
+
+    # 3. Admin kirim foto valid -> tampil preview + Inline Keyboard konfirmasi
+    rec_session.calls.clear()
+    await dp.feed_update(
+        bot,
+        _photo_update(
+            admin_id,
+            "/upload 40000 95000 10 0.25 Kaos Polos AlwaysToUs\nvarian: M,L",
+            update_id=22,
+        ),
+    )
+    preview = rec_session.calls[-1]
+    assert isinstance(preview, SendMessage)
+    assert preview.reply_markup is not None
+    buttons = [btn for row in preview.reply_markup.inline_keyboard for btn in row]
+    unlist_cb = next(btn.callback_data for btn in buttons if btn.callback_data.startswith("upload:unlist:"))
+
+    # 4. Klik tombol Upload Draf (UNLIST) -> publish dipanggil sekali dengan UNLIST
+    rec_session.calls.clear()
+    await dp.feed_update(bot, _make_callback_update(admin_id, unlist_cb, update_id=23))
+    assert published_calls == [("Kaos Polos AlwaysToUs", "UNLIST")]
+    assert any(
+        isinstance(c, EditMessageText) and "990011" in c.text and c.reply_markup is None
+        for c in rec_session.calls
+    )
+
+    # 5. Klik tombol yang sama kedua kalinya -> idempoten, tidak memanggil publish lagi
+    rec_session.calls.clear()
+    await dp.feed_update(bot, _make_callback_update(admin_id, unlist_cb, update_id=24))
+    assert len(published_calls) == 1
+    assert any(
+        isinstance(c, AnswerCallbackQuery) and "sudah diproses" in (c.text or "")
+        for c in rec_session.calls
+    )
 
     await bot.session.close()
     await engine.dispose()

@@ -54,6 +54,22 @@ class Settings(BaseSettings):
     reactive_promo_min_basket_idr: int = Field(default=50000, ge=0)
     reactive_promo_duration_hours: int = Field(default=4, ge=1, le=72)
 
+    # Pengaturan Otomatisasi Upload Produk Baru
+    default_product_category_id: int = Field(default=0, ge=0)
+    default_product_status: str = "UNLIST"
+    default_logistic_ids: str = ""
+    product_templates_path: str = "config/product_templates.json"
+
+    @property
+    def default_logistic_id_list(self) -> list[int]:
+        if not self.default_logistic_ids.strip():
+            return []
+        return [
+            int(tok.strip())
+            for tok in self.default_logistic_ids.split(",")
+            if tok.strip().isdigit()
+        ]
+
     @property
     def boost_item_id_list(self) -> list[int]:
         if not self.auto_boost_item_ids.strip():
