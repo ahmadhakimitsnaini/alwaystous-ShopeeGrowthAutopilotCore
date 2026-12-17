@@ -191,16 +191,16 @@ _Saran Branch:_ `feat/p1-telegram-interactive-controls`
 
 _Saran Branch:_ `chore/p1-alembic-and-production-readiness`
 
-- [ ] **T-08: Setup Migrasi Database `Alembic` (Siap SQLite → PostgreSQL 16)**
+- [x] **T-08: Setup Migrasi Database `Alembic` (Siap SQLite → PostgreSQL 16)**
   - **Prioritas:** P1 | **Ukuran:** `S` (4 file) | **Dependensi:** `T-07`
   - **File Target:** `requirements.txt`, `alembic.ini` _(baru)_, `alembic/env.py` _(baru)_, `alembic/versions/0001_initial_phase1.py` _(baru)_
   - **Sub-task Teknis:**
-    - [ ] Tambahkan `alembic>=1.14.0` ke `requirements.txt` dan instal ke `.venv`.
-    - [ ] Konfigurasi `alembic/env.py` dalam mode _async_ membaca `get_settings().database_url` dan `Base.metadata`.
-    - [ ] Generate migrasi awal `0001_initial_phase1` untuk ke-6 tabel Fase 1 (`shop_credentials`, `product_hpp`, `order_profit_records`, `boost_logs`, `promo_runs`, `webhook_events`).
-    - [ ] Uji `alembic upgrade head` dan `alembic downgrade base` pada database SQLite uji sementara.
+    - [x] Tambahkan `alembic>=1.14.0` ke `requirements.txt` dan instal ke `.venv`.
+    - [x] Konfigurasi `alembic/env.py` dalam mode _async_ membaca `get_settings().database_url` dan `Base.metadata`.
+    - [x] Generate migrasi awal `0001_initial_phase1` untuk ke-6 tabel Fase 1 (`shop_credentials`, `product_hpp`, `order_profit_records`, `boost_logs`, `promo_runs`, `webhook_events`).
+    - [x] Uji `alembic upgrade head` dan `alembic downgrade base` pada database SQLite uji sementara.
   - **Acceptance Criteria:**
-    - [ ] `alembic upgrade head` menciptakan seluruh 6 tabel bersih tanpa error.
+    - [x] `alembic upgrade head` menciptakan seluruh 6 tabel bersih tanpa error.
   - **Verifikasi:** `.venv/bin/alembic upgrade head` pada DB baru + `.venv/bin/pytest -v`.
 
 - [ ] **T-09: Verifikasi Live End-to-End Sandbox (_Test Order_ `code=3`, Escrow, & Voucher)**
@@ -220,10 +220,10 @@ _Saran Branch:_ `chore/p1-alembic-and-production-readiness`
   - **Prioritas:** P1 | **Ukuran:** `M` (3–4 file) | **Dependensi:** `T-08`, `T-09`
   - **File Target:** `docker-compose.yml`, `Dockerfile`, `Caddyfile`, `docs/DEPLOYMENT.md` _(baru)_, `CHANGELOG.md` _(baru)_
   - **Sub-task Teknis:**
-    - [ ] Tambahkan langkah otomatis `alembic upgrade head` pada _entrypoint_ container `api` sebelum menjalankan `uvicorn`.
+    - [x] Tambahkan langkah otomatis `alembic upgrade head` pada _entrypoint_ container `api` sebelum menjalankan `uvicorn`.
     - [ ] Uji `docker compose up --build` lokal (Postgres 16 + Redis 7 + FastAPI + ARQ Worker) dan pastikan `/health`, Redis lock, serta ARQ cron terdaftar tanpa error.
-    - [ ] Tulis `docs/DEPLOYMENT.md` berisi checklist migrasi VPS (DNS A-record, Caddy Auto-TLS, `DEBUG=false`, `SHOPEE_HOST=https://partner.shopeemobile.com`, rotasi `ADMIN_API_KEY`, backup harian `pg_dump`).
-    - [ ] Tulis `CHANGELOG.md` untuk rilis `v1.0.0` dan buat tag Git `v1.0.0`.
+    - [x] Tulis `docs/DEPLOYMENT.md` berisi checklist migrasi VPS (DNS A-record, Caddy Auto-TLS, `DEBUG=false`, `SHOPEE_HOST=https://partner.shopeemobile.com`, rotasi `ADMIN_API_KEY`, backup harian `pg_dump`).
+    - [x] Tulis `CHANGELOG.md` untuk rilis `v1.0.0` (tag Git `v1.0.0` dibuat setelah uji live `T-09` & Docker selesai).
   - **Acceptance Criteria:**
     - [ ] Seluruh service di `docker-compose.yml` berstatus `healthy`/`running` dan lolos smoke test `/health` + auth `X-API-Key`.
   - **Verifikasi:** `docker compose ps`, `curl -i http://127.0.0.1:8000/health`, dan `.venv/bin/pytest -v`.
