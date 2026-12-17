@@ -118,33 +118,33 @@ _Saran Branch:_ `fix/p0-security-and-token-lock`
 
 _Saran Branch:_ `feat/p1-catalog-sync-and-local-runner`
 
-- [ ] **T-04: Sinkronisasi Katalog Otomatis & Logika _Low-Stock Alert_**
+- [x] **T-04: Sinkronisasi Katalog Otomatis & Logika _Low-Stock Alert_**
   - **Prioritas:** P1 | **Ukuran:** `M` (4 file) | **Dependensi:** `T-03`
   - **File Target:** `app/modules/catalog_sync.py` _(baru)_, `app/modules/webhook_processor.py`, `app/main.py`, `tests/test_core_and_modules.py`
   - **Sub-task Teknis:**
-    - [ ] Buat `sync_shop_products()` di `app/modules/catalog_sync.py`: ambil produk `NORMAL` (+ opsional `item_id` manual) via `get_item_list` + `get_item_base_info`, simpan/update nama & `selling_price_idr` ke `product_hpp` **tanpa menimpa** `hpp_idr` yang sudah diisi seller.
-    - [ ] Buat `check_low_stock_items()` yang membaca `stock_info_v2.summary_info.total_available_stock` dan mengembalikan daftar SKU dengan stok `<= LOW_STOCK_THRESHOLD`.
-    - [ ] Tambahkan endpoint terproteksi `POST /api/products/sync` dan `GET /api/products/low-stock` di `app/main.py`.
-    - [ ] Hubungkan pengecekan stok menipis ke `webhook_processor.py` saat pesanan masuk (`code=3`), mengirim alert ke Telegram hanya jika Telegram terkonfigurasi.
-    - [ ] Tulis unit test untuk _sync_ (memastikan `hpp_idr` lama tidak ter-reset) dan deteksi stok di bawah ambang batas.
+    - [x] Buat `sync_shop_products()` di `app/modules/catalog_sync.py`: ambil produk `NORMAL` (+ opsional `item_id` manual) via `get_item_list` + `get_item_base_info`, simpan/update nama & `selling_price_idr` ke `product_hpp` **tanpa menimpa** `hpp_idr` yang sudah diisi seller.
+    - [x] Buat `check_low_stock_items()` yang membaca `stock_info_v2.summary_info.total_available_stock` dan mengembalikan daftar SKU dengan stok `<= LOW_STOCK_THRESHOLD`.
+    - [x] Tambahkan endpoint terproteksi `POST /api/products/sync` dan `GET /api/products/low-stock` di `app/main.py`.
+    - [x] Hubungkan pengecekan stok menipis ke `webhook_processor.py` saat pesanan masuk (`code=3`), mengirim alert ke Telegram hanya jika Telegram terkonfigurasi.
+    - [x] Tulis unit test untuk _sync_ (memastikan `hpp_idr` lama tidak ter-reset) dan deteksi stok di bawah ambang batas.
   - **Acceptance Criteria:**
-    - [ ] `POST /api/products/sync` mengisi SKU baru ke `product_hpp` dengan `hpp_idr=0` dan mempertahankan `hpp_idr` SKU lama.
-    - [ ] SKU dengan stok `<= LOW_STOCK_THRESHOLD` terdeteksi dan tercatat di respons API maupun notifikasi.
+    - [x] `POST /api/products/sync` mengisi SKU baru ke `product_hpp` dengan `hpp_idr=0` dan mempertahankan `hpp_idr` SKU lama.
+    - [x] SKU dengan stok `<= LOW_STOCK_THRESHOLD` terdeteksi dan tercatat di respons API maupun notifikasi.
   - **Verifikasi:** `.venv/bin/pytest -v -k "sync or stock"`.
 
-- [ ] **T-05: Runner Lokal Terpadu (`FastAPI` + `APScheduler`, Telegram Opsional)**
+- [x] **T-05: Runner Lokal Terpadu (`FastAPI` + `APScheduler`, Telegram Opsional)**
   - **Prioritas:** P1 | **Ukuran:** `M` (3 file) | **Dependensi:** `T-04`
   - **File Target:** `app/local_runner.py` _(baru)_, `app/config.py`, `README.md`, `tests/test_core_and_modules.py`
   - **Sub-task Teknis:**
-    - [ ] Buat `app/local_runner.py` yang menjalankan `Uvicorn` (`app.main:app`) dan `AsyncIOScheduler` (`APScheduler`) dalam satu event loop:
+    - [x] Buat `app/local_runner.py` yang menjalankan `Uvicorn` (`app.main:app`) dan `AsyncIOScheduler` (`APScheduler`) dalam satu event loop:
       - Job Auto-Boost setiap 4 jam (`IntervalTrigger(hours=4)`).
       - Job Evaluasi Promo Reaktif setiap 6 jam (`IntervalTrigger(hours=6)`).
       - Job Ringkasan Profit Harian pukul 21:00 WIB (`CronTrigger(hour=21, minute=0, timezone="Asia/Jakarta")`).
-    - [ ] Jalankan polling `aiogram` Bot secara otomatis **hanya jika** `TELEGRAM_BOT_TOKEN` terisi; jika kosong, log pesan informatif dan lanjutkan server + scheduler tanpa error.
-    - [ ] Tambahkan penanganan _graceful shutdown_ (`SIGINT`/`SIGTERM`) agar scheduler, HTTP client, dan polling berhenti bersih.
-    - [ ] Dokumentasikan perintah jalankan tunggal (`.venv/bin/python -m app.local_runner`) di `README.md`.
+    - [x] Jalankan polling `aiogram` Bot secara otomatis **hanya jika** `TELEGRAM_BOT_TOKEN` terisi; jika kosong, log pesan informatif dan lanjutkan server + scheduler tanpa error.
+    - [x] Tambahkan penanganan _graceful shutdown_ (`SIGINT`/`SIGTERM`) agar scheduler, HTTP client, dan polling berhenti bersih.
+    - [x] Dokumentasikan perintah jalankan tunggal (`.venv/bin/python -m app.local_runner`) di `README.md`.
   - **Acceptance Criteria (`AC-6`):**
-    - [ ] Menjalankan `python -m app.local_runner` saat `TELEGRAM_BOT_TOKEN` kosong tetap menyalakan FastAPI + 3 job APScheduler tanpa crash.
+    - [x] Menjalankan `python -m app.local_runner` saat `TELEGRAM_BOT_TOKEN` kosong tetap menyalakan FastAPI + 3 job APScheduler tanpa crash.
   - **Verifikasi:** Uji start/stop lokal `python -m app.local_runner` + cek `/health` + unit test pendaftaran jadwal `build_local_scheduler()`.
 
 ---

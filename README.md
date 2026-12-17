@@ -29,14 +29,22 @@ Generate kunci enkripsi token (`TOKEN_ENCRYPTION_KEY`) sekali saja:
 .venv/bin/python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
 ```
 
-### 2. Jalankan Server FastAPI
+### 2. Jalankan Server Lokal
+Untuk menjalankan **FastAPI + APScheduler (Auto-Boost 4 jam, Cek Promo 6 jam, Ringkasan Profit 21:00 WIB) + Telegram Bot (opsional)** sekaligus dalam satu perintah:
+```bash
+.venv/bin/python -m app.local_runner
+```
+*(Jika `TELEGRAM_BOT_TOKEN` belum diisi, runner tetap menyalakan server API & scheduler tanpa error.)*
+
+Atau jalankan server FastAPI saja (mode pengembangan dengan auto-reload):
 ```bash
 .venv/bin/uvicorn app.main:app --reload --port 8000
 ```
-- Health check: `http://127.0.0.1:8000/health`
-- OAuth link generator: `http://127.0.0.1:8000/oauth/authorize-url`
-- OAuth callback: `http://127.0.0.1:8000/oauth/callback`
-- Shopee Webhook: `POST http://127.0.0.1:8000/webhooks/shopee`
+- Health check (publik): `http://127.0.0.1:8000/health`
+- OAuth link generator (wajib header `X-API-Key`): `http://127.0.0.1:8000/oauth/authorize-url`
+- OAuth callback (publik): `http://127.0.0.1:8000/oauth/callback`
+- Shopee Webhook (publik, verifikasi HMAC): `POST http://127.0.0.1:8000/webhooks/shopee`
+- Sync katalog & stok menipis (wajib header `X-API-Key`): `POST /api/products/sync`, `GET /api/products/low-stock`
 - Swagger API Docs: `http://127.0.0.1:8000/docs`
 
 ### 3. Ekspos HTTPS Lokal untuk Sandbox Webhook

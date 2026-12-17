@@ -19,6 +19,7 @@ from app.core.webhook_router import router as shopee_router
 from app.db.models import ProductHPP
 from app.db.session import get_db_session, init_db
 from app.modules.boost_scheduler import run_auto_boost
+from app.modules.catalog_sync import check_low_stock_items, sync_shop_products
 from app.modules.profit_radar import get_profit_summary, upsert_product_hpp
 from app.modules.reactive_promo import (
     evaluate_and_maybe_launch_reactive_promo,
@@ -179,6 +180,59 @@ def create_app() -> FastAPI:
             tm = TokenManager(cfg, client)
             ended = await stop_active_promos(session, cfg, client, tm)
             return {"ended_voucher_codes": ended}
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.post(
+        "/api/products/sync",
+        tags=["Catalog"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
+    async def sync_products(
+        item_ids: str = "",
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        extra_ids = [
+            int(tok.strip())
+            for tok in item_ids.split(",")
+            if tok.strip().isdigit()
+        ]
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            result = await sync_shop_products(
+                session,
+                cfg,
+                client,
+                tm,
+                extra_item_ids=extra_ids or None,
+            )
+            return result.__dict__
+        except (TokenNotFoundError, ShopeeAPIError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        finally:
+            await client.aclose()
+
+    @app.get(
+        "/api/products/low-stock",
+        tags=["Catalog"],
+        dependencies=[Depends(require_admin_api_key)],
+    )
+    async def list_low_stock_products(
+        cfg: Settings = Depends(get_settings),
+        session: AsyncSession = Depends(get_db_session),
+    ) -> dict[str, Any]:
+        client = ShopeeClient(cfg)
+        try:
+            tm = TokenManager(cfg, client)
+            items = await check_low_stock_items(session, cfg, client, tm)
+            return {
+                "threshold": cfg.low_stock_threshold,
+                "low_stock_items": [item.__dict__ for item in items],
+            }
         except (TokenNotFoundError, ShopeeAPIError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         finally:

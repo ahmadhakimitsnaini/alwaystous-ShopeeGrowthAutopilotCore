@@ -12,6 +12,7 @@ from app.core.shopee_client import ShopeeClient
 from app.core.token_manager import TokenManager
 from app.db.models import WebhookEvent
 from app.db.session import get_session_factory
+from app.modules.catalog_sync import check_low_stock_items
 from app.modules.profit_radar import sync_single_order_profit
 from app.modules.telegram_bot import TelegramNotifier
 
@@ -64,6 +65,36 @@ async def process_webhook_event(event_id: int, payload: dict[str, Any]) -> None:
                             f"Est. Laba Bersih: <b>Rp{rec.net_profit_idr:,.0f} ({rec.margin_pct}%)</b>"
                             f"{warning}"
                         )
+                        if notifier.is_configured:
+                            order_item_ids = [
+                                int(item["item_id"])
+                                for item in (rec.items_json or [])
+                                if item.get("item_id")
+                            ]
+                            try:
+                                low_items = await check_low_stock_items(
+                                    session,
+                                    settings,
+                                    client,
+                                    tm,
+                                    item_ids=order_item_ids or None,
+                                    shop_id=shop_id,
+                                )
+                                if low_items:
+                                    lines = "\n".join(
+                                        f"• <b>{item.product_name}</b> (ID <code>{item.item_id}</code>): "
+                                        f"sisa <b>{item.available_stock}</b> (batas ≤ {item.threshold})"
+                                        for item in low_items
+                                    )
+                                    await notifier.send(
+                                        f"⚠️ <b>Peringatan Stok Menipis</b>\n{lines}"
+                                    )
+                            except Exception:
+                                logger.warning(
+                                    "Gagal memeriksa stok menipis untuk order_sn=%s.",
+                                    order_sn,
+                                    exc_info=True,
+                                )
                     finally:
                         await client.aclose()
                 else:
