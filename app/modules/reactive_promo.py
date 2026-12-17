@@ -32,6 +32,38 @@ class PromoEvaluation:
     promo_run: Optional[PromoRun] = None
 
 
+@dataclass
+class PromoActionResult:
+    ok: bool
+    already_processed: bool
+    status: str
+    message: str
+    promo_run: Optional[PromoRun] = None
+
+
+def _build_voucher_payload(
+    *,
+    voucher_code: str,
+    starts_at: datetime,
+    ends_at: datetime,
+    min_basket_idr: int,
+    discount_pct: float,
+) -> dict[str, object]:
+    return {
+        "voucher_name": f"Flash Reaktif {voucher_code}",
+        "voucher_code": voucher_code,
+        "start_time": int(starts_at.timestamp()),
+        "end_time": int(ends_at.timestamp()),
+        "voucher_type": 1,  # 1 = Shop Voucher
+        "reward_type": 2,   # 2 = Percentage discount
+        "usage_quantity": 10,
+        "min_basket_price": min_basket_idr,
+        "percentage": int(round(discount_pct)),
+        "max_price": int(min_basket_idr * 0.25),
+        "display_channel_list": [1],
+    }
+
+
 def evaluate_margin_safety(
     *,
     products: list[ProductHPP],
@@ -139,19 +171,13 @@ async def evaluate_and_maybe_launch_reactive_promo(
 
     if should_activate_now and client is not None and token_manager is not None:
         access_token = await token_manager.get_valid_access_token(session, target_shop_id)
-        payload = {
-            "voucher_name": f"Flash Reaktif {voucher_code}",
-            "voucher_code": voucher_code,
-            "start_time": int(starts_at.timestamp()),
-            "end_time": int(ends_at.timestamp()),
-            "voucher_type": 1,  # 1 = Shop Voucher
-            "reward_type": 2,   # 2 = Percentage discount
-            "usage_quantity": 10,
-            "min_basket_price": settings.reactive_promo_min_basket_idr,
-            "percentage": int(round(discount_pct)),
-            "max_price": int(settings.reactive_promo_min_basket_idr * 0.25),
-            "display_channel_list": [1],
-        }
+        payload = _build_voucher_payload(
+            voucher_code=voucher_code,
+            starts_at=starts_at,
+            ends_at=ends_at,
+            min_basket_idr=settings.reactive_promo_min_basket_idr,
+            discount_pct=discount_pct,
+        )
         resp = await client.add_voucher(
             access_token=access_token,
             shop_id=target_shop_id,
@@ -224,3 +250,121 @@ async def stop_active_promos(
     await session.commit()
     logger.info("Promo reaktif dihentikan manual: %s", ended_codes)
     return ended_codes
+
+
+async def activate_recommended_promo(
+    session: AsyncSession,
+    settings: Settings,
+    client: ShopeeClient,
+    token_manager: TokenManager,
+    *,
+    promo_run_id: int,
+) -> PromoActionResult:
+    """Aktifkan PromoRun berstatus 'recommended' menjadi 'active' secara idempoten."""
+    stmt = select(PromoRun).where(PromoRun.id == promo_run_id)
+    run = (await session.execute(stmt)).scalar_one_or_none()
+    if run is None:
+        return PromoActionResult(
+            ok=False,
+            already_processed=False,
+            status="not_found",
+            message=f"Rekomendasi promo #{promo_run_id} tidak ditemukan.",
+            promo_run=None,
+        )
+
+    if run.status != "recommended":
+        return PromoActionResult(
+            ok=False,
+            already_processed=True,
+            status=run.status,
+            message=f"Promo {run.voucher_code} sudah diproses sebelumnya (status: {run.status}).",
+            promo_run=run,
+        )
+
+    now = datetime.now(timezone.utc)
+    starts_at = run.starts_at
+    if starts_at.tzinfo is None:
+        starts_at = starts_at.replace(tzinfo=timezone.utc)
+    ends_at = run.ends_at
+    if ends_at.tzinfo is None:
+        ends_at = ends_at.replace(tzinfo=timezone.utc)
+    if starts_at <= now:
+        starts_at = now + timedelta(minutes=2)
+        ends_at = starts_at + timedelta(hours=settings.reactive_promo_duration_hours)
+
+    access_token = await token_manager.get_valid_access_token(session, run.shop_id)
+    payload = _build_voucher_payload(
+        voucher_code=run.voucher_code,
+        starts_at=starts_at,
+        ends_at=ends_at,
+        min_basket_idr=int(run.min_basket_idr),
+        discount_pct=float(run.discount_pct),
+    )
+    resp = await client.add_voucher(
+        access_token=access_token,
+        shop_id=run.shop_id,
+        payload=payload,
+    )
+    run.voucher_id = resp.get("response", {}).get("voucher_id")
+    run.status = "active"
+    run.starts_at = starts_at
+    run.ends_at = ends_at
+    await session.commit()
+    await session.refresh(run)
+
+    logger.info(
+        "Promo reaktif disetujui & diaktifkan: id=%s code=%s voucher_id=%s",
+        run.id,
+        run.voucher_code,
+        run.voucher_id,
+    )
+    return PromoActionResult(
+        ok=True,
+        already_processed=False,
+        status=run.status,
+        message=(
+            f"Voucher <b>{run.voucher_code}</b> ({run.discount_pct}%) berhasil diaktifkan di Shopee "
+            f"(ID <code>{run.voucher_id}</code>). Gunakan /promo_off kapan saja untuk menghentikan."
+        ),
+        promo_run=run,
+    )
+
+
+async def dismiss_recommended_promo(
+    session: AsyncSession,
+    *,
+    promo_run_id: int,
+) -> PromoActionResult:
+    """Tandai PromoRun berstatus 'recommended' sebagai 'dismissed' secara idempoten."""
+    stmt = select(PromoRun).where(PromoRun.id == promo_run_id)
+    run = (await session.execute(stmt)).scalar_one_or_none()
+    if run is None:
+        return PromoActionResult(
+            ok=False,
+            already_processed=False,
+            status="not_found",
+            message=f"Rekomendasi promo #{promo_run_id} tidak ditemukan.",
+            promo_run=None,
+        )
+
+    if run.status != "recommended":
+        return PromoActionResult(
+            ok=False,
+            already_processed=True,
+            status=run.status,
+            message=f"Promo {run.voucher_code} sudah diproses sebelumnya (status: {run.status}).",
+            promo_run=run,
+        )
+
+    run.status = "dismissed"
+    await session.commit()
+    await session.refresh(run)
+
+    logger.info("Promo reaktif diabaikan admin: id=%s code=%s", run.id, run.voucher_code)
+    return PromoActionResult(
+        ok=True,
+        already_processed=False,
+        status=run.status,
+        message=f"Rekomendasi promo <b>{run.voucher_code}</b> diabaikan (status: dismissed).",
+        promo_run=run,
+    )

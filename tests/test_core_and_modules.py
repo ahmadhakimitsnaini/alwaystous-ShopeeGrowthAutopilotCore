@@ -251,6 +251,92 @@ async def test_reactive_promo_margin_guard_and_emergency_stop(
 
 
 @pytest.mark.asyncio
+async def test_reactive_promo_semi_auto_approve_and_dismiss_are_idempotent(
+    test_settings: Settings, db_session: AsyncSession
+) -> None:
+    from app.modules.reactive_promo import (
+        activate_recommended_promo,
+        dismiss_recommended_promo,
+    )
+
+    await upsert_product_hpp(
+        db_session,
+        item_id=202,
+        product_name="Produk Semi Auto",
+        hpp_idr=40000,
+        selling_price_idr=100000,
+    )
+
+    add_voucher_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal add_voucher_calls
+        if request.url.path == "/api/v2/auth/token/get":
+            return httpx.Response(
+                200,
+                json={"access_token": "tok_ok", "refresh_token": "ref_ok", "expire_in": 14400},
+            )
+        if request.url.path == "/api/v2/voucher/add_voucher":
+            add_voucher_calls += 1
+            return httpx.Response(200, json={"response": {"voucher_id": 889900}})
+        return httpx.Response(404, json={"error": "not_found"})
+
+    async_http = httpx.AsyncClient(
+        base_url=test_settings.shopee_host,
+        transport=httpx.MockTransport(handler),
+    )
+    client = ShopeeClient(test_settings, http_client=async_http)
+    tm = TokenManager(test_settings, client)
+    await tm.exchange_code(db_session, code="c_semi", shop_id=555001)
+
+    # Mode default semi-otomatis: TIDAK boleh memanggil add_voucher sebelum disetujui
+    ev = await evaluate_and_maybe_launch_reactive_promo(db_session, test_settings, client, tm)
+    assert ev.should_trigger is True
+    assert ev.safe_margin_ok is True
+    assert ev.promo_run is not None
+    assert ev.promo_run.status == "recommended"
+    assert add_voucher_calls == 0
+
+    # Approve pertama -> panggil add_voucher sekali & status jadi active
+    res_approve_1 = await activate_recommended_promo(
+        db_session, test_settings, client, tm, promo_run_id=ev.promo_run.id
+    )
+    assert res_approve_1.ok is True
+    assert res_approve_1.already_processed is False
+    assert res_approve_1.status == "active"
+    assert res_approve_1.promo_run is not None
+    assert res_approve_1.promo_run.voucher_id == 889900
+    assert add_voucher_calls == 1
+
+    # Approve kedua (klik ulang) -> idempoten, TIDAK memanggil add_voucher lagi
+    res_approve_2 = await activate_recommended_promo(
+        db_session, test_settings, client, tm, promo_run_id=ev.promo_run.id
+    )
+    assert res_approve_2.ok is False
+    assert res_approve_2.already_processed is True
+    assert res_approve_2.status == "active"
+    assert add_voucher_calls == 1
+
+    # Uji alur dismiss + klik ulang idempoten pada PromoRun recommended baru
+    ev2 = await evaluate_and_maybe_launch_reactive_promo(
+        db_session,
+        test_settings.model_copy(update={"shopee_shop_id": 555002}),
+    )
+    assert ev2.promo_run is not None
+    assert ev2.promo_run.status == "recommended"
+
+    res_dismiss_1 = await dismiss_recommended_promo(db_session, promo_run_id=ev2.promo_run.id)
+    assert res_dismiss_1.ok is True
+    assert res_dismiss_1.status == "dismissed"
+
+    res_dismiss_2 = await dismiss_recommended_promo(db_session, promo_run_id=ev2.promo_run.id)
+    assert res_dismiss_2.ok is False
+    assert res_dismiss_2.already_processed is True
+    assert res_dismiss_2.status == "dismissed"
+    await async_http.aclose()
+
+
+@pytest.mark.asyncio
 async def test_profit_summary_excludes_cancelled_orders(db_session: AsyncSession) -> None:
     now = datetime.now(timezone.utc)
     db_session.add_all(
