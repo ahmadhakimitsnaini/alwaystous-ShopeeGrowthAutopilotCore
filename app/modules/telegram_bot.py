@@ -3,25 +3,64 @@
 from __future__ import annotations
 
 import logging
-from typing import Optional
+from typing import Any, Optional
 
 import httpx
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.filters import Command
-from aiogram.types import Message
+from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 from app.config import Settings
 from app.core.shopee_client import ShopeeClient
 from app.core.token_manager import TokenManager
 from app.db.session import get_session_factory
 from app.modules.boost_scheduler import run_auto_boost
+from app.modules.catalog_sync import sync_shop_products
 from app.modules.profit_radar import get_profit_summary, upsert_product_hpp
 from app.modules.reactive_promo import (
+    activate_recommended_promo,
+    dismiss_recommended_promo,
     evaluate_and_maybe_launch_reactive_promo,
     stop_active_promos,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def build_promo_approval_keyboard(promo_run_id: int) -> InlineKeyboardMarkup:
+    """Bangun Inline Keyboard persetujuan promo reaktif semi-otomatis."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Setuju Aktifkan Voucher",
+                    callback_data=f"promo:approve:{promo_run_id}",
+                ),
+                InlineKeyboardButton(
+                    text="❌ Abaikan",
+                    callback_data=f"promo:dismiss:{promo_run_id}",
+                ),
+            ]
+        ]
+    )
+
+
+def build_promo_approval_markup_dict(promo_run_id: int) -> dict[str, Any]:
+    """Representasi JSON reply_markup untuk TelegramNotifier HTTP API."""
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "✅ Setuju Aktifkan Voucher",
+                    "callback_data": f"promo:approve:{promo_run_id}",
+                },
+                {
+                    "text": "❌ Abaikan",
+                    "callback_data": f"promo:dismiss:{promo_run_id}",
+                },
+            ]
+        ]
+    }
 
 
 class TelegramNotifier:
@@ -35,21 +74,26 @@ class TelegramNotifier:
     def is_configured(self) -> bool:
         return bool(self.token and self.chat_id)
 
-    async def send(self, text: str) -> bool:
+    async def send(
+        self,
+        text: str,
+        *,
+        reply_markup: Optional[dict[str, Any]] = None,
+    ) -> bool:
         if not self.is_configured:
             logger.debug("Telegram belum dikonfigurasi; pesan dilewati: %s", text[:100])
             return False
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
+        payload: dict[str, Any] = {
+            "chat_id": self.chat_id,
+            "text": text,
+            "parse_mode": "HTML",
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
         try:
             async with httpx.AsyncClient(timeout=10.0) as client:
-                resp = await client.post(
-                    url,
-                    json={
-                        "chat_id": self.chat_id,
-                        "text": text,
-                        "parse_mode": "HTML",
-                    },
-                )
+                resp = await client.post(url, json=payload)
                 resp.raise_for_status()
             return True
         except Exception:
@@ -63,10 +107,13 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
     router = Router()
     admin_chat_id = settings.telegram_admin_chat_id.strip()
 
-    def _is_admin(message: Message) -> bool:
+    def _is_admin_chat_id(chat_id: Optional[int]) -> bool:
         if not admin_chat_id:
             return True
-        return str(message.chat.id) == admin_chat_id
+        return chat_id is not None and str(chat_id) == admin_chat_id
+
+    def _is_admin(message: Message) -> bool:
+        return _is_admin_chat_id(message.chat.id if message.chat else None)
 
     @router.message(Command("start", "help"))
     async def cmd_help(message: Message) -> None:
@@ -76,6 +123,7 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
             "<b>AlwaysToUs — Shopee Growth Autopilot</b>\n\n"
             "Perintah tersedia:\n"
             "• /status — Cek status token OAuth & koneksi toko\n"
+            "• /sync_products — Tarik daftar SKU Shopee ke tabel HPP\n"
             "• /boost — Jalankan Auto-Boost 5 SKU sekarang\n"
             "• /profit [hari] — Ringkasan omzet & laba bersih (default 1 hari)\n"
             "• /hpp &lt;item_id&gt; &lt;hpp&gt; &lt;harga_jual&gt; &lt;nama&gt; — Simpan HPP produk\n"
@@ -83,6 +131,34 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
             "• /promo_off — Tombol darurat hentikan semua promo reaktif aktif",
             parse_mode="HTML",
         )
+
+    @router.message(Command("sync_products"))
+    async def cmd_sync_products(message: Message) -> None:
+        if not _is_admin(message):
+            return
+        factory = get_session_factory()
+        client = ShopeeClient(settings)
+        try:
+            async with factory() as session:
+                tm = TokenManager(settings, client)
+                res = await sync_shop_products(session, settings, client, tm)
+                missing_note = (
+                    f"\n⚠️ SKU yang HPP-nya masih 0: <code>{res.missing_hpp_item_ids}</code>\n"
+                    "Gunakan <code>/hpp &lt;item_id&gt; &lt;hpp&gt; &lt;harga_jual&gt; &lt;nama&gt;</code> untuk melengkapi."
+                    if res.missing_hpp_item_ids
+                    else "\n✅ Seluruh SKU tersinkron sudah memiliki data HPP."
+                )
+                await message.answer(
+                    f"<b>Sinkronisasi Katalog Selesai</b>\n"
+                    f"Total tersinkron: <b>{res.synced_count}</b> SKU "
+                    f"(baru: {res.created_count}, diperbarui: {res.updated_count})"
+                    f"{missing_note}",
+                    parse_mode="HTML",
+                )
+        except Exception as exc:
+            await message.answer(f"Gagal sinkronisasi katalog: <code>{exc}</code>", parse_mode="HTML")
+        finally:
+            await client.aclose()
 
     @router.message(Command("status"))
     async def cmd_status(message: Message) -> None:
@@ -200,13 +276,66 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
                 ev = await evaluate_and_maybe_launch_reactive_promo(
                     session, settings, client, tm
                 )
+                keyboard = (
+                    build_promo_approval_keyboard(ev.promo_run.id)
+                    if ev.promo_run is not None and ev.promo_run.status == "recommended"
+                    else None
+                )
                 await message.answer(
                     f"<b>Evaluasi Promo Reaktif</b>\n"
                     f"Margin baseline: {ev.baseline_margin_pct}%\n"
                     f"Estimasi setelah diskon: {ev.estimated_margin_after_pct}%\n"
                     f"Status: {ev.reason}",
                     parse_mode="HTML",
+                    reply_markup=keyboard,
                 )
+        except Exception as exc:
+            await message.answer(f"Gagal evaluasi promo: <code>{exc}</code>", parse_mode="HTML")
+        finally:
+            await client.aclose()
+
+    @router.callback_query(F.data.startswith("promo:"))
+    async def cb_promo_action(callback: CallbackQuery) -> None:
+        chat_id = (
+            callback.message.chat.id
+            if callback.message and callback.message.chat
+            else (callback.from_user.id if callback.from_user else None)
+        )
+        if not _is_admin_chat_id(chat_id):
+            return
+
+        raw_data = callback.data or ""
+        parts = raw_data.split(":")
+        if len(parts) != 3 or parts[1] not in {"approve", "dismiss"} or not parts[2].isdigit():
+            await callback.answer("Aksi promo tidak valid.", show_alert=True)
+            return
+
+        action = parts[1]
+        promo_run_id = int(parts[2])
+        factory = get_session_factory()
+        client = ShopeeClient(settings)
+        try:
+            async with factory() as session:
+                if action == "approve":
+                    tm = TokenManager(settings, client)
+                    res = await activate_recommended_promo(
+                        session, settings, client, tm, promo_run_id=promo_run_id
+                    )
+                else:
+                    res = await dismiss_recommended_promo(session, promo_run_id=promo_run_id)
+
+            if callback.message is not None:
+                await callback.message.edit_text(
+                    res.message,
+                    parse_mode="HTML",
+                    reply_markup=None,
+                )
+            await callback.answer(
+                "Berhasil diproses." if res.ok else res.message[:180],
+                show_alert=not res.ok,
+            )
+        except Exception as exc:
+            await callback.answer(f"Gagal memproses promo: {exc}"[:180], show_alert=True)
         finally:
             await client.aclose()
 

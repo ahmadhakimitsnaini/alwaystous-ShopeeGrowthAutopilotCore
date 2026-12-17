@@ -16,7 +16,7 @@ from app.db.session import get_session_factory, init_db
 from app.modules.boost_scheduler import run_auto_boost
 from app.modules.profit_radar import get_profit_summary
 from app.modules.reactive_promo import evaluate_and_maybe_launch_reactive_promo
-from app.modules.telegram_bot import TelegramNotifier
+from app.modules.telegram_bot import TelegramNotifier, build_promo_approval_markup_dict
 from app.modules.webhook_processor import process_webhook_event
 
 logger = logging.getLogger(__name__)
@@ -68,7 +68,15 @@ async def cron_reactive_promo_check(ctx: dict[str, Any]) -> None:
             tm = TokenManager(settings, client)
             ev = await evaluate_and_maybe_launch_reactive_promo(session, settings, client, tm)
             if ev.should_trigger:
-                await notifier.send(f"🎯 <b>Radar Promo Reaktif</b>\n{ev.reason}")
+                markup = (
+                    build_promo_approval_markup_dict(ev.promo_run.id)
+                    if ev.promo_run is not None and ev.promo_run.status == "recommended"
+                    else None
+                )
+                await notifier.send(
+                    f"🎯 <b>Radar Promo Reaktif</b>\n{ev.reason}",
+                    reply_markup=markup,
+                )
     except Exception:
         logger.exception("Cron Reactive Promo gagal.")
     finally:

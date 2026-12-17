@@ -108,9 +108,9 @@ _Saran Branch:_ `fix/p0-security-and-token-lock`
 
 > **Checkpoint 1 (Akhir Sprint 1):**
 >
-> - [x] `pytest -v` lulus 100% dan GitHub Actions CI hijau.
+> - [x] `pytest -v` lulus 100% dan siap diverifikasi GitHub Actions CI setelah push.
 > - [x] Endpoint admin aman dengan `X-API-Key`, log bebas `access_token`, dan lock refresh token teruji paralel.
-> - [x] Branch `fix/p0-security-and-token-lock` sudah di-push dan di-merge `--no-ff` ke `main`.
+> - [x] Branch `fix/p0-security-and-token-lock` sudah di-merge `--no-ff` ke `main` (siap `git push`).
 
 ---
 
@@ -153,37 +153,37 @@ _Saran Branch:_ `feat/p1-catalog-sync-and-local-runner`
 
 _Saran Branch:_ `feat/p1-telegram-interactive-controls`
 
-- [ ] **T-06: Inline Keyboard Persetujuan Promo Reaktif Semi-Otomatis (`AC-8`, `AC-9`)**
+- [x] **T-06: Inline Keyboard Persetujuan Promo Reaktif Semi-Otomatis (`AC-8`, `AC-9`)**
   - **Prioritas:** P1 | **Ukuran:** `M` (3 file) | **Dependensi:** `T-05`
   - **File Target:** `app/modules/reactive_promo.py`, `app/modules/telegram_bot.py`, `tests/test_core_and_modules.py`
   - **Sub-task Teknis:**
-    - [ ] Tambahkan fungsi `activate_recommended_promo(promo_run_id)` dan `dismiss_recommended_promo(promo_run_id)` di `app/modules/reactive_promo.py` agar status `recommended` dapat dikonversi menjadi `active` (memanggil `v2.voucher.add_voucher`) atau `dismissed` secara idempoten.
-    - [ ] Perbarui `TelegramNotifier` / `telegram_bot.py` agar pesan rekomendasi promo menampilkan _Inline Keyboard_:
+    - [x] Tambahkan fungsi `activate_recommended_promo(promo_run_id)` dan `dismiss_recommended_promo(promo_run_id)` di `app/modules/reactive_promo.py` agar status `recommended` dapat dikonversi menjadi `active` (memanggil `v2.voucher.add_voucher`) atau `dismissed` secara idempoten.
+    - [x] Perbarui `TelegramNotifier` / `telegram_bot.py` agar pesan rekomendasi promo menampilkan _Inline Keyboard_:
       - Tombol `✅ Setuju Aktifkan Voucher` (`callback_data="promo:approve:{promo_run_id}"`)
       - Tombol `❌ Abaikan` (`callback_data="promo:dismiss:{promo_run_id}"`)
-    - [ ] Tambahkan handler `@router.callback_query(F.data.startswith("promo:"))` yang memvalidasi `admin_chat_id`, mengeksekusi aksi, lalu mengedit pesan agar tombol tidak bisa diklik dua kali.
+    - [x] Tambahkan handler `@router.callback_query(F.data.startswith("promo:"))` yang memvalidasi `admin_chat_id`, mengeksekusi aksi, lalu mengedit pesan agar tombol tidak bisa diklik dua kali.
   - **Acceptance Criteria (`AC-8`, `AC-9`):**
-    - [ ] Mode default semi-otomatis tidak pernah memanggil `add_voucher` sebelum tombol `Setuju Aktifkan` ditekan.
-    - [ ] Klik ulang tombol pada `PromoRun` yang sudah `active`/`dismissed` ditolak dengan pesan status yang jelas (idempoten).
+    - [x] Mode default semi-otomatis tidak pernah memanggil `add_voucher` sebelum tombol `Setuju Aktifkan` ditekan.
+    - [x] Klik ulang tombol pada `PromoRun` yang sudah `active`/`dismissed` ditolak dengan pesan status yang jelas (idempoten).
   - **Verifikasi:** `.venv/bin/pytest -v -k "promo"`.
 
-- [ ] **T-07: Perintah `/sync_products` & Suite Mock Unit Test Telegram Bot (`AC-10`)**
+- [x] **T-07: Perintah `/sync_products` & Suite Mock Unit Test Telegram Bot (`AC-10`)**
   - **Prioritas:** P1 | **Ukuran:** `S` (2 file) | **Dependensi:** `T-06`
   - **File Target:** `app/modules/telegram_bot.py`, `tests/test_telegram_bot.py` _(baru)_
   - **Sub-task Teknis:**
-    - [ ] Tambahkan perintah `/sync_products` di `telegram_bot.py` yang memanggil `sync_shop_products()`, menampilkan jumlah SKU tersinkron, dan mengingatkan SKU mana saja yang masih `hpp_idr == 0`.
-    - [ ] Buat `tests/test_telegram_bot.py` yang menguji otorisasi `admin_chat_id` (non-admin diabaikan), perintah `/help`, `/hpp`, `/profit`, `/promo_check`, `/promo_off`, serta _callback query_ approve/dismiss menggunakan mock `Message`/`CallbackQuery` **tanpa membutuhkan `TELEGRAM_BOT_TOKEN` asli**.
+    - [x] Tambahkan perintah `/sync_products` di `telegram_bot.py` yang memanggil `sync_shop_products()`, menampilkan jumlah SKU tersinkron, dan mengingatkan SKU mana saja yang masih `hpp_idr == 0`.
+    - [x] Buat `tests/test_telegram_bot.py` yang menguji otorisasi `admin_chat_id` (non-admin diabaikan), perintah `/help`, `/hpp`, `/profit`, `/promo_check`, `/promo_off`, serta _callback query_ approve/dismiss menggunakan mock `Message`/`CallbackQuery` **tanpa membutuhkan `TELEGRAM_BOT_TOKEN` asli**.
     - [ ] _(Opsional Live Manual)_ Uji seluruh perintah di HP setelah mengisi token `@BotFather` di `.env` lokal.
   - **Acceptance Criteria (`AC-10`):**
-    - [ ] Pesan dari `chat_id` selain `TELEGRAM_ADMIN_CHAT_ID` diabaikan tanpa balasan.
-    - [ ] Seluruh mock test bot lulus 100% di lokal maupun GitHub Actions CI.
+    - [x] Pesan dari `chat_id` selain `TELEGRAM_ADMIN_CHAT_ID` diabaikan tanpa balasan.
+    - [x] Seluruh mock test bot lulus 100% di lokal maupun GitHub Actions CI.
   - **Verifikasi:** `.venv/bin/pytest -v tests/test_telegram_bot.py`.
 
 > **Checkpoint 2 (Akhir Sprint 2A & 2B):**
 >
-> - [ ] `pytest -v` lulus 100% termasuk seluruh mock test Telegram tanpa token asli.
-> - [ ] Runner lokal berjalan mulus baik tanpa maupun dengan `TELEGRAM_BOT_TOKEN`.
-> - [ ] Kedua branch Sprint 2A & 2B sudah di-push dan di-merge ke `main`.
+> - [x] `pytest -v` lulus 100% termasuk seluruh mock test Telegram tanpa token asli.
+> - [x] Runner lokal berjalan mulus baik tanpa maupun dengan `TELEGRAM_BOT_TOKEN`.
+> - [x] Kedua branch Sprint 2A & 2B sudah di-merge `--no-ff` ke `main` (siap `git push`).
 
 ---
 

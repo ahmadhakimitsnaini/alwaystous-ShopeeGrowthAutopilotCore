@@ -22,7 +22,11 @@ from app.main import app as fastapi_app
 from app.modules.boost_scheduler import run_auto_boost
 from app.modules.profit_radar import get_profit_summary
 from app.modules.reactive_promo import evaluate_and_maybe_launch_reactive_promo
-from app.modules.telegram_bot import TelegramNotifier, build_telegram_dispatcher
+from app.modules.telegram_bot import (
+    TelegramNotifier,
+    build_promo_approval_markup_dict,
+    build_telegram_dispatcher,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +63,15 @@ async def _job_reactive_promo_check(settings: Settings) -> None:
             tm = TokenManager(settings, client)
             ev = await evaluate_and_maybe_launch_reactive_promo(session, settings, client, tm)
             if ev.should_trigger:
-                await notifier.send(f"🎯 <b>Radar Promo Reaktif</b>\n{ev.reason}")
+                markup = (
+                    build_promo_approval_markup_dict(ev.promo_run.id)
+                    if ev.promo_run is not None and ev.promo_run.status == "recommended"
+                    else None
+                )
+                await notifier.send(
+                    f"🎯 <b>Radar Promo Reaktif</b>\n{ev.reason}",
+                    reply_markup=markup,
+                )
     except Exception:
         logger.exception("Local job Reactive Promo gagal.")
     finally:
