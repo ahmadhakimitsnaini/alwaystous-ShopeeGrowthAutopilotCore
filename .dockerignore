@@ -1,0 +1,38 @@
+# Version control & local environments
+.git/
+.gitignore
+.github/
+.venv/
+venv/
+
+# Secrets & local data (NEVER bake into image layers)
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+logs/
+*.log
+
+# Python caches & tests
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+tests/
+pytest.ini
+
+# Docs & OS files
+docs/
+*.md
+.DS_Store
+.vscode/
+.idea/
