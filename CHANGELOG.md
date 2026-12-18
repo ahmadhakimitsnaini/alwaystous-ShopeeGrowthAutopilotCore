@@ -11,7 +11,7 @@ Seluruh perubahan penting pada **AlwaysToUs — Shopee Growth Autopilot Core** d
   - Endpoint terproteksi `X-API-Key`: `GET /api/products/publish-metadata`, `POST /api/products/publish`, dan `POST /api/products/publish-csv`.
   - Alur upload foto interaktif via Telegram Bot (`/upload_help` & foto dengan caption `/upload ...`) dengan preview & *Inline Keyboard* `[Upload Draf (UNLIST)]` / `[Upload & Tayangkan]` / `[Batal]`.
 - **Alembic Database Migrations (`T-08`):** Konfigurasi async Alembic (`alembic.ini`, `alembic/env.py`) dan migrasi awal `0001_initial_phase1` untuk seluruh 6 tabel Fase 1 (kompatibel SQLite async & PostgreSQL 16).
-- **Production Readiness (`T-10`):** Entrypoint container `scripts/entrypoint.sh` untuk menjalankan `alembic upgrade head` otomatis pada service `api`, healthcheck container API di `docker-compose.yml`, serta panduan go-live VPS di `docs/DEPLOYMENT.md`.
+- **Production Readiness (`T-10`):** Entrypoint container `scripts/entrypoint.sh` untuk menjalankan `alembic upgrade head` otomatis pada service `api`, `.dockerignore` untuk mencegah `.env`/`.venv` masuk image, urutan startup aman `worker`/`caddy` → `api (healthy)` di `docker-compose.yml`, serta panduan go-live VPS di `docs/DEPLOYMENT.md` (terverifikasi penuh pada stack lokal Postgres 16 + Redis 7 + FastAPI + ARQ + Caddy).
 - **Telegram Interactive Controls (`T-06`, `T-07`):**
   - Persetujuan promo reaktif semi-otomatis via *Inline Keyboard* (`✅ Setuju Aktifkan Voucher` / `❌ Abaikan`) dengan aksi idempoten `activate_recommended_promo()` & `dismiss_recommended_promo()`.
   - Perintah `/sync_products` dan suite pengujian mock penuh (`tests/test_telegram_bot.py`) tanpa membutuhkan token bot asli.

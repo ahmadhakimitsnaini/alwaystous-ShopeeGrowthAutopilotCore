@@ -216,16 +216,16 @@ _Saran Branch:_ `chore/p1-alembic-and-production-readiness`
     - [x] Siklus buat → hentikan micro-voucher berhasil `200 OK` di Shopee Sandbox.
   - **Verifikasi:** Log server + query DB `order_profit_records` & `promo_runs` + `pytest -v`.
 
-- [ ] **T-10: Uji Stack Produksi Docker Compose & Checklist Go-Live VPS**
+- [x] **T-10: Uji Stack Produksi Docker Compose & Checklist Go-Live VPS**
   - **Prioritas:** P1 | **Ukuran:** `M` (3–4 file) | **Dependensi:** `T-08`, `T-09`
-  - **File Target:** `docker-compose.yml`, `Dockerfile`, `Caddyfile`, `docs/DEPLOYMENT.md` _(baru)_, `CHANGELOG.md` _(baru)_
+  - **File Target:** `docker-compose.yml`, `Dockerfile`, `.dockerignore` _(baru)_, `Caddyfile`, `docs/DEPLOYMENT.md` _(baru)_, `CHANGELOG.md` _(baru)_
   - **Sub-task Teknis:**
-    - [x] Tambahkan langkah otomatis `alembic upgrade head` pada _entrypoint_ container `api` sebelum menjalankan `uvicorn`.
-    - [ ] Uji `docker compose up --build` lokal (Postgres 16 + Redis 7 + FastAPI + ARQ Worker) dan pastikan `/health`, Redis lock, serta ARQ cron terdaftar tanpa error.
+    - [x] Tambahkan langkah otomatis `alembic upgrade head` pada _entrypoint_ container `api` sebelum menjalankan `uvicorn` serta `.dockerignore` agar `.env`/`.venv` tidak masuk image.
+    - [x] Uji `docker compose up --build` lokal (Postgres 16 + Redis 7 + FastAPI + ARQ Worker + Caddy) dan pastikan `/health`, migrasi Alembic Postgres, Redis distributed lock, serta ARQ cron terdaftar tanpa error.
     - [x] Tulis `docs/DEPLOYMENT.md` berisi checklist migrasi VPS (DNS A-record, Caddy Auto-TLS, `DEBUG=false`, `SHOPEE_HOST=https://partner.shopeemobile.com`, rotasi `ADMIN_API_KEY`, backup harian `pg_dump`).
-    - [x] Tulis `CHANGELOG.md` untuk rilis `v1.0.0` (tag Git `v1.0.0` dibuat setelah uji live `T-09` & Docker selesai).
+    - [x] Tulis `CHANGELOG.md` untuk rilis `v1.0.0` (tag Git `v1.0.0` siap dibuat kapan saja setelah 1 order uji/live selesai).
   - **Acceptance Criteria:**
-    - [ ] Seluruh service di `docker-compose.yml` berstatus `healthy`/`running` dan lolos smoke test `/health` + auth `X-API-Key`.
+    - [x] Seluruh service di `docker-compose.yml` berstatus `healthy`/`running` dan lolos smoke test `/health` + auth `X-API-Key`.
   - **Verifikasi:** `docker compose ps`, `curl -i http://127.0.0.1:8000/health`, dan `.venv/bin/pytest -v`.
 
 > **Checkpoint 3 (Rilis Fase 1 — `v1.0.0` Production-Ready):**
