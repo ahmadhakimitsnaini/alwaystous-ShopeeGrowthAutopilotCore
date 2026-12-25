@@ -20,7 +20,7 @@ from app.core.token_manager import TokenManager
 from app.db.session import get_session_factory, init_db
 from app.main import app as fastapi_app
 from app.modules.boost_scheduler import run_auto_boost
-from app.modules.profit_radar import get_profit_summary
+from app.modules.profit_radar import get_profit_summary, reconcile_pending_profits
 from app.modules.reactive_promo import evaluate_and_maybe_launch_reactive_promo
 from app.modules.telegram_bot import (
     TelegramNotifier,
@@ -65,7 +65,8 @@ async def _job_reactive_promo_check(settings: Settings) -> None:
             if ev.should_trigger:
                 markup = (
                     build_promo_approval_markup_dict(ev.promo_run.id)
-                    if ev.promo_run is not None and ev.promo_run.status == "recommended"
+                    if settings.reactive_promo_allow_shop_voucher
+                    and ev.promo_run is not None and ev.promo_run.status == "recommended"
                     else None
                 )
                 await notifier.send(
@@ -85,19 +86,23 @@ async def _job_daily_profit_digest(settings: Settings) -> None:
     notifier = TelegramNotifier(settings)
     try:
         async with factory() as session:
-            summary = await get_profit_summary(session, shop_id=settings.shopee_shop_id, days=1)
+            summary = await get_profit_summary(
+                session, shop_id=settings.shopee_shop_id, days=1,
+                require_completed=settings.profit_require_completed,
+            )
             await notifier.send(
                 f"📊 <b>Ringkasan Harian AlwaysToUs</b>\n"
                 f"Order valid: <b>{summary.order_count}</b>\n"
                 f"Omzet: Rp{summary.total_gross_idr:,.0f}\n"
-                f"Laba bersih: <b>Rp{summary.total_net_profit_idr:,.0f} ({summary.avg_margin_pct}%)</b>"
+                f"Menunggu verifikasi: {summary.pending_order_count} order\n"
+                f"Laba terverifikasi: <b>Rp{summary.total_net_profit_idr:,.0f} ({summary.avg_margin_pct}%)</b>"
             )
     except Exception:
         logger.exception("Local job Daily Profit Digest gagal.")
 
 
 def build_local_scheduler(settings: Settings) -> AsyncIOScheduler:
-    """Bangun AsyncIOScheduler dengan 3 jadwal inti Fase 1."""
+    """Bangun AsyncIOScheduler dengan jadwal inti Fase 1."""
     scheduler = AsyncIOScheduler(timezone="Asia/Jakarta")
     scheduler.add_job(
         _job_auto_boost,
@@ -121,6 +126,13 @@ def build_local_scheduler(settings: Settings) -> AsyncIOScheduler:
         args=[settings],
         id="daily_profit_digest",
         name="Ringkasan Profit Harian 21:00 WIB",
+        replace_existing=True,
+    )
+    scheduler.add_job(
+        reconcile_pending_profits,
+        trigger=IntervalTrigger(minutes=5),
+        args=[settings],
+        id="reconcile_pending_profits",
         replace_existing=True,
     )
     return scheduler

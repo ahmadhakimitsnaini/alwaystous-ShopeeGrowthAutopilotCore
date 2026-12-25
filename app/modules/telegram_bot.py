@@ -202,7 +202,7 @@ class TelegramNotifier:
         reply_markup: Optional[dict[str, Any]] = None,
     ) -> bool:
         if not self.is_configured:
-            logger.debug("Telegram belum dikonfigurasi; pesan dilewati: %s", text[:100])
+            logger.debug("Telegram belum dikonfigurasi; pesan dilewati.")
             return False
         url = f"https://api.telegram.org/bot{self.token}/sendMessage"
         payload: dict[str, Any] = {
@@ -217,8 +217,8 @@ class TelegramNotifier:
                 resp = await client.post(url, json=payload)
                 resp.raise_for_status()
             return True
-        except Exception:
-            logger.exception("Gagal mengirim notifikasi Telegram.")
+        except (httpx.HTTPError, ValueError) as exc:
+            logger.warning("Gagal mengirim notifikasi Telegram (%s).", type(exc).__name__)
             return False
 
 
@@ -487,15 +487,20 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
         days = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else 1
         factory = get_session_factory()
         async with factory() as session:
-            summary = await get_profit_summary(session, shop_id=settings.shopee_shop_id, days=days)
+            summary = await get_profit_summary(
+                session, shop_id=settings.shopee_shop_id, days=days,
+                require_completed=settings.profit_require_completed,
+            )
             await message.answer(
                 f"<b>Radar Profit ({days} Hari Terakhir)</b>\n"
                 f"Order valid: <b>{summary.order_count}</b>\n"
                 f"Omzet kotor: Rp{summary.total_gross_idr:,.0f}\n"
                 f"Dana escrow: Rp{summary.total_escrow_idr:,.0f}\n"
                 f"Total HPP: Rp{summary.total_hpp_idr:,.0f}\n"
-                f"<b>Laba bersih: Rp{summary.total_net_profit_idr:,.0f} ({summary.avg_margin_pct}%)</b>\n"
-                f"Order tanpa HPP: {summary.orders_missing_hpp}",
+                f"<b>Laba terverifikasi: Rp{summary.total_net_profit_idr:,.0f} ({summary.avg_margin_pct}%)</b>\n"
+                f"Order tanpa HPP: {summary.orders_missing_hpp}\n"
+                f"Order menunggu verifikasi: {summary.pending_order_count} "
+                f"(omzet Rp{summary.pending_gross_idr:,.0f})",
                 parse_mode="HTML",
             )
 
@@ -548,7 +553,8 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
                 )
                 keyboard = (
                     build_promo_approval_keyboard(ev.promo_run.id)
-                    if ev.promo_run is not None and ev.promo_run.status == "recommended"
+                    if settings.reactive_promo_allow_shop_voucher
+                    and ev.promo_run is not None and ev.promo_run.status == "recommended"
                     else None
                 )
                 await message.answer(
@@ -623,6 +629,8 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
                     await message.answer("Tidak ada promo reaktif yang sedang aktif.")
                 else:
                     await message.answer(f"Promo reaktif dihentikan: <code>{ended}</code>", parse_mode="HTML")
+        except Exception as exc:
+            await message.answer(f"Penghentian promo belum terkonfirmasi. {exc}")
         finally:
             await client.aclose()
 
@@ -631,7 +639,7 @@ def build_telegram_dispatcher(settings: Settings) -> Dispatcher:
 
 
 async def run_telegram_polling(settings: Settings) -> None:
-    """Jalankan bot Telegram secara standalone (opsional untuk development)."""
+    """Jalankan konsumen pesan dan callback Telegram."""
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi di .env")
     bot = Bot(token=settings.telegram_bot_token)
