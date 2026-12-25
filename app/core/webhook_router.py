@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+from hashlib import sha256
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request, Response
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings, get_settings
@@ -18,13 +21,14 @@ from app.db.session import get_db_session
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+MAX_WEBHOOK_BYTES = 256 * 1024
 
 
 async def dispatch_webhook_event(event_id: int, payload: dict[str, Any]) -> None:
     """Jalankan pemrosesan webhook secara asinkron di luar request HTTP."""
     from app.modules.webhook_processor import process_webhook_event
 
-    await process_webhook_event(event_id=event_id, payload=payload)
+    await process_webhook_event(event_id)
 
 
 @router.get(
@@ -85,13 +89,12 @@ async def receive_shopee_webhook(
 
     Wajib membalas HTTP 200 OK dengan body kosong dalam < 3 detik sesuai SLA Shopee Open Platform.
     """
-    raw_body = await request.body()
-    logger.info(
-        "Webhook masuk: url=%s bytes=%d has_auth=%s",
-        request.url,
-        len(raw_body),
-        bool(authorization),
-    )
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > MAX_WEBHOOK_BYTES:
+            raise HTTPException(status_code=413, detail="Webhook payload too large")
+        body.extend(chunk)
+    raw_body = bytes(body)
 
     # Gunakan PUBLIC_BASE_URL + path jika berada di balik reverse proxy / tunnel,
     # atau fallback ke str(request.url) saat pengujian langsung.
@@ -106,52 +109,47 @@ async def receive_shopee_webhook(
         for url in candidate_urls
     )
     if not signature_valid:
-        if settings.debug:
-            logger.warning(
-                "Webhook ditolak (debug): auth_len=%d auth_prefix=%s body=%s",
-                len(authorization or ""),
-                (authorization or "")[:16],
-                raw_body.decode("utf-8", errors="replace")[:300],
-            )
-        else:
-            logger.warning("Webhook ditolak: signature Authorization tidak valid.")
+        logger.warning("Webhook ditolak: signature tidak valid, bytes=%d.", len(raw_body))
         raise HTTPException(status_code=401, detail="Invalid webhook signature")
 
     try:
         payload = json.loads(raw_body.decode("utf-8"))
-    except ValueError as exc:
+        if not isinstance(payload, dict) or not isinstance(payload.get("data", {}), (dict, type(None))):
+            raise ValueError("Payload webhook harus berbentuk objek.")
+        code = int(payload["code"])
+        shop_id = int(payload["shop_id"]) if payload.get("shop_id") is not None else None
+        timestamp = int(payload["timestamp"]) if payload.get("timestamp") is not None else None
+        canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except (ValueError, TypeError, KeyError, OverflowError) as exc:
         raise HTTPException(status_code=400, detail="Invalid JSON payload") from exc
 
-    code = int(payload.get("code", -1))
     # Code 0 adalah ping verifikasi callback_url dari Shopee Console -> langsung balas 200 kosong
     if code == 0:
         logger.info("Shopee Push verification ping (code=0) berhasil diverifikasi.")
         return Response(status_code=200)
 
+    delivery_key = sha256(canonical.encode("utf-8")).hexdigest()
     event = WebhookEvent(
         code=code,
-        shop_id=payload.get("shop_id"),
-        event_timestamp=payload.get("timestamp"),
+        shop_id=shop_id,
+        event_timestamp=timestamp,
         payload=payload,
         processed=False,
+        delivery_key=delivery_key,
     )
     session.add(event)
-    await session.commit()
-    await session.refresh(event)
+    try:
+        await session.commit()
+    except IntegrityError:
+        await session.rollback()
+        if await session.scalar(select(WebhookEvent.id).where(
+            WebhookEvent.delivery_key == delivery_key
+        )) is None:
+            raise
+        return Response(status_code=200)
 
-    # Delegasikan ke Redis ARQ jika aktif, jika tidak pakai FastAPI BackgroundTasks
-    if settings.use_redis_queue:
-        try:
-            from arq import create_pool
-            from arq.connections import RedisSettings
-
-            pool = await create_pool(RedisSettings.from_dsn(settings.redis_url))
-            await pool.enqueue_job("task_process_webhook", event.id, payload)
-            await pool.aclose()
-        except Exception:
-            logger.exception("Gagal enqueue ke Redis ARQ, fallback ke BackgroundTasks.")
-            background_tasks.add_task(dispatch_webhook_event, event.id, payload)
-    else:
+    if not settings.use_redis_queue:
+        await session.refresh(event)
         background_tasks.add_task(dispatch_webhook_event, event.id, payload)
 
     return Response(status_code=200)
