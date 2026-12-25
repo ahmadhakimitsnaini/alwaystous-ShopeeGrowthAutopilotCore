@@ -14,12 +14,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import Settings
 from app.core.security import TokenCipher
-from app.core.shopee_client import ShopeeClient
+from app.core.shopee_client import ShopeeAPIError, ShopeeClient
 from app.db.models import ShopCredential
 
 logger = logging.getLogger(__name__)
 REFRESH_BUFFER_SECONDS = 900  # Refresh otomatis 15 menit sebelum kadaluarsa
-TOKEN_REFRESH_LOCK_TTL_SECONDS = 30
+TOKEN_REFRESH_LOCK_TTL_SECONDS = 90
 
 
 class TokenNotFoundError(RuntimeError):
@@ -53,7 +53,7 @@ class TokenManager:
 
     @asynccontextmanager
     async def _acquire_refresh_lock(self, shop_id: int) -> AsyncIterator[None]:
-        """Ambil Redis distributed lock saat USE_REDIS_QUEUE=True, atau fallback ke asyncio.Lock."""
+        """Tunda refresh bila koordinasi antarproses tidak tersedia."""
         if not self.settings.use_redis_queue:
             async with self._get_lock(shop_id):
                 yield
@@ -68,35 +68,28 @@ class TokenManager:
             if redis_client is None:
                 import redis.asyncio as aioredis
 
-                redis_client = aioredis.from_url(self.settings.redis_url)
+                redis_client = aioredis.from_url(
+                    self.settings.redis_url, socket_connect_timeout=3, socket_timeout=3
+                )
                 created_client = True
 
             redis_lock = redis_client.lock(
                 lock_name,
                 timeout=TOKEN_REFRESH_LOCK_TTL_SECONDS,
-                blocking_timeout=TOKEN_REFRESH_LOCK_TTL_SECONDS,
+                blocking_timeout=10,
             )
             acquired = await redis_lock.acquire(blocking=True)
             if not acquired:
                 raise TimeoutError(f"Timeout menunggu Redis lock refresh token: {lock_name}")
-        except TimeoutError:
-            if created_client and redis_client is not None:
-                await redis_client.aclose()
-            raise
-        except Exception:
-            logger.warning(
-                "Redis distributed lock tidak tersedia (%s); fallback ke asyncio.Lock lokal.",
-                lock_name,
-                exc_info=True,
-            )
+        except Exception as exc:
             if created_client and redis_client is not None:
                 try:
                     await redis_client.aclose()
                 except Exception:
                     pass
-            async with self._get_lock(shop_id):
-                yield
-            return
+            raise ShopeeAPIError(
+                "token_refresh_unavailable", "Koordinasi refresh token belum tersedia.", status_code=503
+            ) from exc
 
         try:
             yield
@@ -147,7 +140,6 @@ class TokenManager:
 
         # Kunci per shop_id (Redis distributed lock / asyncio.Lock) + double-checked locking
         async with self._acquire_refresh_lock(shop_id):
-            session.expire_all()
             cred = await self._fetch_credential(session, shop_id)
             if cred is None:
                 raise TokenNotFoundError(
@@ -159,10 +151,11 @@ class TokenManager:
                 return self.cipher.decrypt(cred.access_token_enc)
 
             current_refresh_token = self.cipher.decrypt(cred.refresh_token_enc)
-            refreshed = await self.client.refresh_access_token(
-                refresh_token=current_refresh_token,
-                shop_id=shop_id,
-            )
+            async with asyncio.timeout(25):
+                refreshed = await self.client.refresh_access_token(
+                    refresh_token=current_refresh_token,
+                    shop_id=shop_id,
+                )
             updated = await self._upsert_credential(
                 session=session,
                 shop_id=shop_id,
@@ -197,7 +190,9 @@ class TokenManager:
         session: AsyncSession,
         shop_id: int,
     ) -> Optional[ShopCredential]:
-        stmt = select(ShopCredential).where(ShopCredential.shop_id == shop_id)
+        stmt = select(ShopCredential).where(
+            ShopCredential.shop_id == shop_id
+        ).execution_options(populate_existing=True)
         result = await session.execute(stmt)
         return result.scalar_one_or_none()
 

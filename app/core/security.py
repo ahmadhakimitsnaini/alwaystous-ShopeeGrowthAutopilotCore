@@ -68,9 +68,9 @@ def redact_sensitive_text(
 def verify_admin_api_key(provided_key: Optional[str], expected_key: str) -> bool:
     """Verifikasi header X-API-Key secara constant-time (fail-closed jika belum dikonfigurasi)."""
     expected = expected_key.strip()
-    if not expected or not provided_key:
+    if not expected or expected.lower().startswith("replace_with") or not provided_key:
         return False
-    return hmac.compare_digest(provided_key.strip(), expected)
+    return hmac.compare_digest(provided_key.strip().encode(), expected.encode())
 
 
 async def require_admin_api_key(
