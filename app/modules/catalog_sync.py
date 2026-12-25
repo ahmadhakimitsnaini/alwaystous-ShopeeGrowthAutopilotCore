@@ -78,12 +78,13 @@ def extract_available_stock(item: dict[str, Any]) -> Optional[int]:
     return None
 
 
-async def _fetch_normal_item_ids(
+async def fetch_normal_item_ids(
     client: ShopeeClient,
     *,
     access_token: str,
     shop_id: int,
     max_pages: int = 10,
+    require_complete: bool = False,
 ) -> list[int]:
     """Ambil seluruh item_id berstatus NORMAL secara berhalaman."""
     item_ids: list[int] = []
@@ -100,16 +101,25 @@ async def _fetch_normal_item_ids(
         for raw_item in body.get("item", []):
             if "item_id" in raw_item:
                 item_ids.append(int(raw_item["item_id"]))
+        if require_complete and (
+            not isinstance(body.get("item"), list) or not isinstance(body.get("has_next_page"), bool)
+        ):
+            raise ValueError("Shopee tidak mengonfirmasi halaman katalog.")
         if not body.get("has_next_page"):
             break
         next_offset = body.get("next_offset")
         if next_offset is None or int(next_offset) <= offset:
+            if require_complete:
+                raise ValueError("Kursor katalog Shopee tidak dapat dilanjutkan.")
             break
         offset = int(next_offset)
+    else:
+        if require_complete:
+            raise ValueError("Katalog Shopee melebihi batas halaman pemeriksaan.")
     return list(dict.fromkeys(item_ids))
 
 
-async def _fetch_items_base_info(
+async def fetch_items_base_info(
     client: ShopeeClient,
     *,
     access_token: str,
@@ -142,7 +152,7 @@ async def sync_shop_products(
     target_shop_id = shop_id or settings.shopee_shop_id
     access_token = await token_manager.get_valid_access_token(session, target_shop_id)
 
-    discovered_ids = await _fetch_normal_item_ids(
+    discovered_ids = await fetch_normal_item_ids(
         client,
         access_token=access_token,
         shop_id=target_shop_id,
@@ -172,7 +182,7 @@ async def sync_shop_products(
             items=[],
         )
 
-    raw_items = await _fetch_items_base_info(
+    raw_items = await fetch_items_base_info(
         client,
         access_token=access_token,
         shop_id=target_shop_id,
@@ -219,7 +229,7 @@ async def sync_shop_products(
                 record.sku_code = sku_code
             updated_count += 1
 
-        if float(record.hpp_idr) <= 0.0:
+        if float(record.hpp_idr) <= 0.0 and not record.zero_hpp_confirmed:
             missing_hpp_ids.append(item_id)
 
         synced_summary.append(
@@ -274,7 +284,7 @@ async def check_low_stock_items(
         db_ids = (await session.execute(select(ProductHPP.item_id))).scalars().all()
         target_ids = list(dict.fromkeys([*(int(i) for i in db_ids), *settings.boost_item_id_list]))
         if not target_ids:
-            target_ids = await _fetch_normal_item_ids(
+            target_ids = await fetch_normal_item_ids(
                 client,
                 access_token=access_token,
                 shop_id=target_shop_id,
@@ -283,7 +293,7 @@ async def check_low_stock_items(
     if not target_ids:
         return []
 
-    raw_items = await _fetch_items_base_info(
+    raw_items = await fetch_items_base_info(
         client,
         access_token=access_token,
         shop_id=target_shop_id,

@@ -15,17 +15,24 @@ import csv
 import io
 import json
 import logging
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import timedelta, timezone
+from hashlib import sha256
+from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field
+import httpx
+from pydantic import BaseModel, Field, model_validator
+from sqlalchemy import update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import PROJECT_ROOT, Settings
 from app.core.shopee_client import ShopeeClient
 from app.core.token_manager import TokenManager
-from app.modules.profit_radar import upsert_product_hpp
+from app.db.models import ProductPublishAttempt, utcnow
+from app.modules.profit_radar import has_verified_hpp, upsert_product_hpp
 from app.modules.reactive_promo import ESTIMATED_SHOPEE_FEE_PCT
 
 logger = logging.getLogger(__name__)
@@ -43,19 +50,28 @@ class ProductTierInput(BaseModel):
     options: list[str] = Field(..., min_length=1, max_length=50)
 
 
-class ProductVariantInput(BaseModel):
+class ProductCostInput(BaseModel):
+    hpp_idr: float = Field(..., ge=0, allow_inf_nan=False)
+    zero_hpp_confirmed: bool = False
+
+    @model_validator(mode="after")
+    def validate_zero_cost(self):
+        if self.zero_hpp_confirmed and self.hpp_idr != 0:
+            raise ValueError("Konfirmasi biaya nol hanya berlaku untuk HPP 0.")
+        return self
+
+
+class ProductVariantInput(ProductCostInput):
     tier_values: list[str] = Field(..., min_length=1, max_length=2)
     sku_code: str = Field(default="", max_length=100)
-    hpp_idr: float = Field(..., ge=0)
-    selling_price_idr: float = Field(..., gt=0)
+    selling_price_idr: float = Field(..., gt=0, allow_inf_nan=False)
     stock: int = Field(..., ge=0)
 
 
-class ProductPublishInput(BaseModel):
+class ProductPublishInput(ProductCostInput):
     product_name: str = Field(..., min_length=5, max_length=120)
     description: str = Field(..., min_length=10, max_length=3000)
-    hpp_idr: float = Field(..., ge=0)
-    selling_price_idr: float = Field(..., gt=0)
+    selling_price_idr: float = Field(..., gt=0, allow_inf_nan=False)
     stock: int = Field(default=10, ge=0)
     weight_kg: float = Field(default=0.25, gt=0, le=100)
     category_id: Optional[int] = Field(default=None, gt=0)
@@ -73,6 +89,7 @@ class ProductPublishInput(BaseModel):
     boost_priority: int = Field(default=0)
     boost_enabled: bool = Field(default=True)
     allow_low_margin: bool = Field(default=False)
+    submission_id: str = Field(default="", max_length=100)
 
 
 @dataclass
@@ -131,9 +148,10 @@ def validate_product_margin(
     selling_price_idr: float,
     min_safe_margin_pct: float,
     estimated_platform_fee_pct: float = ESTIMATED_SHOPEE_FEE_PCT,
+    zero_hpp_confirmed: bool = False,
 ) -> tuple[bool, float]:
     """Hitung estimasi margin bersih setelah potongan Shopee dan cek batas aman."""
-    if selling_price_idr <= 0:
+    if not isfinite(selling_price_idr) or selling_price_idr <= 0 or not has_verified_hpp(hpp_idr, zero_hpp_confirmed):
         return False, 0.0
     gross_margin_pct = ((selling_price_idr - hpp_idr) / selling_price_idr) * 100.0
     net_margin_pct = round(gross_margin_pct - estimated_platform_fee_pct, 2)
@@ -295,7 +313,7 @@ def parse_products_csv(
         category_id, template_key, sku_code, item_status, image_paths (pisah ';'),
         image_ids (pisah ';'), tier_name, variant_options (pisah ';'),
         variant_prices (pisah ';'), variant_stocks (pisah ';'), variant_hpps (pisah ';'),
-        variant_skus (pisah ';'), allow_low_margin
+        variant_skus (pisah ';'), allow_low_margin, submission_id
     """
     reader = csv.DictReader(io.StringIO(csv_text.strip()))
     drafts: list[ProductPublishInput] = []
@@ -372,6 +390,7 @@ def parse_products_csv(
                 product_name=row.get("product_name", ""),
                 description=row.get("description", ""),
                 hpp_idr=hpp_idr,
+                zero_hpp_confirmed=row.get("zero_hpp_confirmed", "").lower() in {"true", "1", "yes"},
                 selling_price_idr=selling_price,
                 stock=stock,
                 weight_kg=weight_kg,
@@ -384,6 +403,7 @@ def parse_products_csv(
                 logistic_ids=logistic_ids,
                 tiers=tiers,
                 variants=variants,
+                submission_id=row.get("submission_id", ""),
                 allow_low_margin=allow_low_margin,
             )
         )
@@ -454,6 +474,57 @@ async def fetch_publish_metadata(
     return result
 
 
+def _ordered_model_ids(expected: list[dict[str, Any]], actual: list[dict[str, Any]]) -> list[int]:
+    by_tier = {
+        tuple(model["tier_index"]): int(model["model_id"])
+        for model in actual
+        if isinstance(model.get("tier_index"), list) and model.get("model_id")
+    }
+    ids = [by_tier.get(tuple(model["tier_index"]), 0) for model in expected]
+    if len(actual) != len(expected) or any(model_id <= 0 for model_id in ids) or len(set(ids)) != len(ids):
+        raise ProductPublishValidationError("ID varian belum cocok dengan kombinasi tier.")
+    return ids
+
+
+async def reconcile_publication(
+    session: AsyncSession, settings: Settings, client: ShopeeClient,
+    token_manager: TokenManager, publication_key: str, item_id: int,
+) -> str:
+    """Hubungkan listing yang ditemukan operator atau buka ulang inisialisasi varian kosong."""
+    attempt = await session.get(ProductPublishAttempt, publication_key)
+    if attempt is None or attempt.shop_id != settings.shopee_shop_id:
+        raise ProductPublishValidationError("Pengajuan tidak ditemukan.")
+    status = attempt.status
+    if status not in {"creating", "initializing"}:
+        raise ProductPublishValidationError("Pengajuan tidak membutuhkan rekonsiliasi manual.")
+    updated_at = attempt.updated_at if attempt.updated_at.tzinfo else attempt.updated_at.replace(tzinfo=timezone.utc)
+    if utcnow() - updated_at < timedelta(minutes=5):
+        raise ProductPublishValidationError("Tunggu lima menit agar panggilan Shopee yang sedang berjalan selesai.")
+    if attempt.item_id is not None and attempt.item_id != item_id:
+        raise ProductPublishValidationError("ID tidak cocok dengan listing yang sudah tercatat.")
+    token = await token_manager.get_valid_access_token(session, attempt.shop_id)
+    info = await client.get_item_base_info(token, attempt.shop_id, [item_id])
+    matches = [item for item in info.get("response", {}).get("item_list", []) if (
+        item.get("item_id") == item_id and item.get("item_name") == attempt.item_name
+        and (item.get("item_sku") or "") == attempt.item_sku
+    )]
+    if len(matches) != 1:
+        raise ProductPublishValidationError("Nama atau SKU listing Shopee tidak cocok dengan pengajuan.")
+    if status == "initializing":
+        response = await client.get_model_list(token, attempt.shop_id, item_id)
+        body = response.get("response", {})
+        if body.get("model") != [] or matches[0].get("has_model") is not False:
+            raise ProductPublishValidationError("Shopee belum memastikan bahwa listing belum memiliki varian.")
+    claimed = await session.scalar(update(ProductPublishAttempt).where(
+        ProductPublishAttempt.publication_key == publication_key,
+        ProductPublishAttempt.status == status, ProductPublishAttempt.updated_at == attempt.updated_at,
+    ).values(item_id=item_id, status="item_created").returning(ProductPublishAttempt.publication_key))
+    await session.commit()
+    if not claimed:
+        raise ProductPublishValidationError("Pengajuan sudah diperbarui. Muat ulang status sebelum melanjutkan.")
+    return "item_created"
+
+
 async def publish_single_product(
     session: AsyncSession,
     settings: Settings,
@@ -489,6 +560,7 @@ async def publish_single_product(
     # 2. Validasi Margin Guard (induk + seluruh varian)
     is_safe, est_margin = validate_product_margin(
         hpp_idr=draft.hpp_idr,
+        zero_hpp_confirmed=draft.zero_hpp_confirmed,
         selling_price_idr=draft.selling_price_idr,
         min_safe_margin_pct=settings.min_safe_margin_pct,
     )
@@ -501,6 +573,7 @@ async def publish_single_product(
     for variant in draft.variants:
         v_safe, v_margin = validate_product_margin(
             hpp_idr=variant.hpp_idr,
+            zero_hpp_confirmed=variant.zero_hpp_confirmed,
             selling_price_idr=variant.selling_price_idr,
             min_safe_margin_pct=settings.min_safe_margin_pct,
         )
@@ -532,79 +605,116 @@ async def publish_single_product(
             "Minimal 1 gambar (image_paths, image_ids, atau foto upload) wajib disertakan."
         )
 
+    normalized = json.dumps(
+        draft.model_dump(mode="json", exclude={"image_paths"}), sort_keys=True, separators=(",", ":")
+    )
+    fingerprint = sha256(normalized.encode("utf-8"))
+    fingerprint.update(str(target_shop_id).encode("ascii"))
+    for _, contents, _ in validated_uploads:
+        fingerprint.update(sha256(contents).digest())
+    publication_key = fingerprint.hexdigest()
+
+    attempt = await session.get(ProductPublishAttempt, publication_key)
+    if attempt is not None and attempt.result is not None:
+        return ProductPublishResult(**attempt.result)
+    if attempt is not None and attempt.item_id is None:
+        raise ProductPublishValidationError(
+            f"Status pembuatan listing belum diketahui. Rekonsiliasi pengajuan {publication_key}."
+        )
     access_token = await token_manager.get_valid_access_token(session, target_shop_id)
-
-    # 4. Resolusi channel logistik aktif
-    logistic_ids = (
-        list(draft.logistic_ids)
-        or [int(x) for x in (tpl.get("logistic_ids") or [])]
-        or settings.default_logistic_id_list
-    )
-    if not logistic_ids:
-        log_resp = await client.get_logistics_channel_list(
-            access_token=access_token,
-            shop_id=target_shop_id,
-        )
-        channels = log_resp.get("response", {}).get("logistics_channel_list", [])
-        logistic_ids = [
-            int(ch["logistics_channel_id"])
-            for ch in channels
-            if ch.get("enabled") and ch.get("logistics_channel_id")
-        ]
-
-    # 5. Unggah gambar ke Shopee Media Space
-    uploaded_image_ids = list(draft.image_ids)
-    for filename, img_bytes, mime in validated_uploads:
-        up_resp = await client.upload_image(
-            img_bytes,
-            filename,
-            content_type=mime,
-            scene="normal",
-        )
-        img_info = up_resp.get("response", {}).get("image_info", {})
-        image_id = str(img_info.get("image_id") or "")
-        if not image_id:
-            raise ProductPublishValidationError(
-                f"Shopee tidak mengembalikan image_id untuk gambar '{filename}'."
-            )
-        uploaded_image_ids.append(image_id)
-
-    # 6. Buat produk via v2.product.add_item
     item_status = draft.item_status or settings.default_product_status
-    add_payload = build_add_item_payload(
-        draft,
-        image_ids=uploaded_image_ids,
-        category_id=category_id,
-        logistic_ids=logistic_ids,
-        brand_id=brand_id,
-        brand_name=brand_name,
-        attributes=attributes,
-        item_status=item_status,
-    )
-    add_resp = await client.add_item(
-        access_token=access_token,
-        shop_id=target_shop_id,
-        payload=add_payload,
-    )
-    item_id = int(add_resp.get("response", {}).get("item_id") or 0)
-    if item_id <= 0:
-        raise ProductPublishValidationError("Shopee tidak mengembalikan item_id valid.")
 
-    # 7. Inisialisasi varian (jika ada) via v2.product.init_tier_variation
-    created_model_ids: list[int] = []
-    if tier_payload is not None:
-        tier_variation, models = tier_payload
-        tier_resp = await client.init_tier_variation(
-            access_token=access_token,
-            shop_id=target_shop_id,
-            item_id=item_id,
-            tier_variation=tier_variation,
-            model=models,
+    if attempt is None:
+        logistic_ids = (
+            list(draft.logistic_ids)
+            or [int(x) for x in (tpl.get("logistic_ids") or [])]
+            or settings.default_logistic_id_list
         )
-        resp_models = tier_resp.get("response", {}).get("model", [])
-        created_model_ids = [
-            int(m["model_id"]) for m in resp_models if m.get("model_id") is not None
-        ]
+        if not logistic_ids:
+            log_resp = await client.get_logistics_channel_list(
+                access_token=access_token, shop_id=target_shop_id,
+            )
+            channels = log_resp.get("response", {}).get("logistics_channel_list", [])
+            logistic_ids = [
+                int(ch["logistics_channel_id"])
+                for ch in channels if ch.get("enabled") and ch.get("logistics_channel_id")
+            ]
+        uploaded_image_ids = list(draft.image_ids)
+        for filename, img_bytes, mime in validated_uploads:
+            up_resp = await client.upload_image(img_bytes, filename, content_type=mime, scene="normal")
+            image_id = str(up_resp.get("response", {}).get("image_info", {}).get("image_id") or "")
+            if not image_id:
+                raise ProductPublishValidationError(
+                    f"Shopee tidak mengembalikan image_id untuk gambar '{filename}'."
+                )
+            uploaded_image_ids.append(image_id)
+
+        add_payload = build_add_item_payload(
+            draft, image_ids=uploaded_image_ids, category_id=category_id, logistic_ids=logistic_ids,
+            brand_id=brand_id, brand_name=brand_name, attributes=attributes, item_status=item_status,
+        )
+        attempt = ProductPublishAttempt(
+            publication_key=publication_key, shop_id=target_shop_id, status="creating",
+            item_name=str(add_payload["item_name"]), item_sku=str(add_payload.get("item_sku", "")),
+            image_ids=uploaded_image_ids,
+        )
+        session.add(attempt)
+        try:
+            await session.commit()
+        except IntegrityError as exc:
+            await session.rollback()
+            raise ProductPublishValidationError("Pengajuan yang sama sedang diproses. Periksa kembali statusnya.") from exc
+        try:
+            add_resp = await client.add_item(access_token=access_token, shop_id=target_shop_id, payload=add_payload)
+            created_id = int(add_resp.get("response", {}).get("item_id") or 0)
+            if created_id <= 0:
+                raise ValueError("ID listing belum tersedia.")
+        except (ShopeeAPIError, httpx.HTTPError, ValueError, TypeError) as exc:
+            raise ProductPublishValidationError(
+                f"Status pembuatan listing belum diketahui. Rekonsiliasi pengajuan {publication_key}."
+            ) from exc
+        attempt.item_id = created_id
+        attempt.status = "item_created"
+        await session.commit()
+
+    item_id = attempt.item_id
+    uploaded_image_ids = attempt.image_ids
+    created_model_ids = list(attempt.model_ids)
+    if tier_payload is not None and not created_model_ids:
+        tier_variation, models = tier_payload
+        claimed = await session.scalar(update(ProductPublishAttempt).where(
+            ProductPublishAttempt.publication_key == publication_key,
+            ProductPublishAttempt.status == "item_created",
+        ).values(status="initializing").returning(ProductPublishAttempt.publication_key))
+        await session.commit()
+        if claimed is not None:
+            tier_resp = await client.init_tier_variation(
+                access_token=access_token, shop_id=target_shop_id, item_id=item_id,
+                tier_variation=tier_variation, model=models,
+            )
+            reported = tier_resp.get("response", {}).get("model", [])
+            if not reported or any("tier_index" not in model for model in reported):
+                tier_resp = await client.get_model_list(access_token, target_shop_id, item_id)
+        else:
+            tier_resp = await client.get_model_list(access_token, target_shop_id, item_id)
+        try:
+            created_model_ids = _ordered_model_ids(models, tier_resp.get("response", {}).get("model") or [])
+        except (ValueError, TypeError) as exc:
+            raise ProductPublishValidationError(
+                f"Listing {item_id} tersimpan. Rekonsiliasi varian untuk pengajuan {publication_key}."
+            ) from exc
+        attempt.model_ids = created_model_ids
+        await session.commit()
+
+    await session.execute(update(ProductPublishAttempt).where(
+        ProductPublishAttempt.publication_key == publication_key,
+    ).values(status="saving"))
+    await session.refresh(attempt)
+    if attempt.result is not None:
+        result = ProductPublishResult(**attempt.result)
+        attempt.status = "complete"
+        await session.commit()
+        return result
 
     # 8. Simpan otomatis HPP induk & varian ke product_hpp lokal
     hpp_saved = 0
@@ -615,9 +725,11 @@ async def publish_single_product(
         sku_code=draft.sku_code,
         product_name=draft.product_name,
         hpp_idr=draft.hpp_idr,
+        zero_hpp_confirmed=draft.zero_hpp_confirmed,
         selling_price_idr=draft.selling_price_idr,
         boost_priority=draft.boost_priority,
         boost_enabled=draft.boost_enabled,
+        commit=False,
     )
     hpp_saved += 1
 
@@ -631,9 +743,11 @@ async def publish_single_product(
                 sku_code=variant.sku_code,
                 product_name=f"{draft.product_name} ({variant_label})"[:255],
                 hpp_idr=variant.hpp_idr,
+                zero_hpp_confirmed=variant.zero_hpp_confirmed,
                 selling_price_idr=variant.selling_price_idr,
                 boost_priority=draft.boost_priority,
                 boost_enabled=False,
+                commit=False,
             )
             hpp_saved += 1
 
@@ -645,7 +759,7 @@ async def publish_single_product(
         created_model_ids,
         hpp_saved,
     )
-    return ProductPublishResult(
+    result = ProductPublishResult(
         shop_id=target_shop_id,
         item_id=item_id,
         item_status=item_status,
@@ -655,6 +769,10 @@ async def publish_single_product(
         estimated_margin_pct=est_margin,
         hpp_saved_count=hpp_saved,
     )
+    attempt.result = asdict(result)
+    attempt.status = "complete"
+    await session.commit()
+    return result
 
 
 async def publish_products_from_csv(
@@ -692,6 +810,7 @@ async def publish_products_from_csv(
             result.succeeded.append(pub.__dict__)
             result.succeeded_count += 1
         except Exception as exc:
+            await session.rollback()
             logger.warning("Batch upload baris #%d (%s) gagal: %s", idx, draft.product_name, exc)
             result.failed.append(
                 {

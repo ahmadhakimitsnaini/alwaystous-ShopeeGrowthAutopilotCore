@@ -6,6 +6,7 @@ import asyncio
 from logging.config import fileConfig
 
 from alembic import context
+import sqlalchemy as sa
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
@@ -15,7 +16,7 @@ from app.db.models import Base
 
 config = context.config
 
-if config.config_file_name is not None:
+if config.config_file_name is not None and "connection" not in config.attributes:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
@@ -46,6 +47,15 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
+    if connection.dialect.name == "sqlite" and config.attributes.get("adopt_legacy_sqlite"):
+        tables = set(sa.inspect(connection).get_table_names())
+        legacy_tables = {"shop_credentials", "product_hpp", "order_profit_records",
+                         "boost_logs", "promo_runs", "webhook_events"}
+        if "alembic_version" not in tables and tables.intersection(legacy_tables):
+            if not legacy_tables.issubset(tables):
+                raise RuntimeError("Skema SQLite lama tidak lengkap. Periksa backup sebelum migrasi.")
+            config.attributes["legacy_detected"] = True
+            return
     context.configure(
         connection=connection,
         target_metadata=target_metadata,
@@ -72,7 +82,11 @@ async def run_async_migrations() -> None:
 
 def run_migrations_online() -> None:
     """Jalankan migrasi dalam mode online async."""
-    asyncio.run(run_async_migrations())
+    connection = config.attributes.get("connection")
+    if connection is None:
+        asyncio.run(run_async_migrations())
+    else:
+        do_run_migrations(connection)
 
 
 if context.is_offline_mode():

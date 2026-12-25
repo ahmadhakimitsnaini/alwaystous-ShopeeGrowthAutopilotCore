@@ -52,6 +52,7 @@ class ProductHPP(Base):
     sku_code: Mapped[str] = mapped_column(String(120), default="", nullable=False)
     product_name: Mapped[str] = mapped_column(String(255), nullable=False)
     hpp_idr: Mapped[float] = mapped_column(Float, nullable=False)
+    zero_hpp_confirmed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     selling_price_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     boost_priority: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     boost_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
@@ -71,6 +72,7 @@ class OrderProfitRecord(Base):
 
     gross_amount_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     escrow_amount_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    escrow_available: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     shopee_fees_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     seller_voucher_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
     total_hpp_idr: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
@@ -102,6 +104,7 @@ class PromoRun(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     shop_id: Mapped[int] = mapped_column(BigInteger, index=True, nullable=False)
+    open_shop_id: Mapped[Optional[int]] = mapped_column(BigInteger, unique=True)
     voucher_id: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True, index=True)
     voucher_code: Mapped[str] = mapped_column(String(64), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="recommended", nullable=False)
@@ -112,6 +115,7 @@ class PromoRun(Base):
     starts_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     ends_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
 class WebhookEvent(Base):
@@ -125,5 +129,26 @@ class WebhookEvent(Base):
     event_timestamp: Mapped[Optional[int]] = mapped_column(BigInteger, nullable=True)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON, nullable=False)
     processed: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    delivery_key: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    claim_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     received_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+
+
+class ProductPublishAttempt(Base):
+    """Checkpoint untuk publikasi yang melintasi Shopee dan database lokal."""
+
+    __tablename__ = "product_publish_attempts"
+
+    publication_key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    shop_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False)
+    item_id: Mapped[Optional[int]] = mapped_column(BigInteger)
+    item_name: Mapped[str] = mapped_column(String(120), nullable=False)
+    item_sku: Mapped[str] = mapped_column(String(100), nullable=False)
+    image_ids: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    model_ids: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
+    result: Mapped[Optional[dict[str, Any]]] = mapped_column(JSON)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)

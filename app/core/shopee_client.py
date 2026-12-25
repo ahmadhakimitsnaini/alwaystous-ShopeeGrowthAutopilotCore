@@ -168,7 +168,13 @@ class ShopeeClient:
         elif json_body is not None:
             request_kwargs["json"] = json_body
 
-        response = await self._client.request(**request_kwargs)
+        try:
+            response = await self._client.request(**request_kwargs)
+        except httpx.RequestError as exc:
+            raise ShopeeAPIError(
+                error="transport_unavailable", message="Koneksi ke Shopee terputus atau melebihi batas waktu.",
+                status_code=503,
+            ) from exc
         try:
             data = response.json()
         except ValueError as exc:
@@ -247,6 +253,12 @@ class ShopeeClient:
             access_token=access_token,
             shop_id=shop_id,
             params={"item_id_list": ",".join(str(i) for i in item_id_list)},
+        )
+
+    async def get_model_list(self, access_token: str, shop_id: int, item_id: int) -> dict[str, Any]:
+        return await self.call_shop(
+            "GET", "/api/v2/product/get_model_list", access_token=access_token,
+            shop_id=shop_id, params={"item_id": item_id},
         )
 
     async def boost_item(

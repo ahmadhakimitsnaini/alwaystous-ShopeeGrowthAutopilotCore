@@ -3,6 +3,7 @@ from pathlib import Path
 
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
+from sqlalchemy.engine import make_url
 
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -18,7 +19,7 @@ class Settings(BaseSettings):
     # Aplikasi
     app_name: str = "AlwaysToUs Shopee Autopilot"
     app_env: str = "sandbox"
-    debug: bool = True
+    debug: bool = False
     public_base_url: str = "https://localhost:8000"
     local_host: str = "127.0.0.1"
     local_port: int = Field(default=8000, ge=1, le=65535)
@@ -37,6 +38,7 @@ class Settings(BaseSettings):
 
     # Database & Redis
     database_url: str = "sqlite+aiosqlite:///./data/alwaystous.db"
+    postgres_password: str = Field(default="", repr=False)
     redis_url: str = "redis://localhost:6379/0"
     use_redis_queue: bool = False
 
@@ -49,7 +51,10 @@ class Settings(BaseSettings):
     low_stock_threshold: int = Field(default=3, ge=0)
     min_safe_margin_pct: float = Field(default=15.0, ge=0.0, le=95.0)
     cold_shop_hours: int = Field(default=36, ge=1)
+    profit_require_completed: bool = True
     reactive_promo_auto_activate: bool = False
+    reactive_promo_allow_shop_voucher: bool = False
+    reactive_promo_approval_minutes: int = Field(default=30, ge=1, le=360)
     reactive_promo_default_discount_pct: float = Field(default=10.0, ge=1.0, le=50.0)
     reactive_promo_min_basket_idr: int = Field(default=50000, ge=0)
     reactive_promo_duration_hours: int = Field(default=4, ge=1, le=72)
@@ -96,9 +101,25 @@ class Settings(BaseSettings):
             if self.database_url == "sqlite+aiosqlite:///./data/alwaystous.db":
                 self.database_url = f"sqlite+aiosqlite:///{data_dir / 'alwaystous.db'}"
 
+    def validate_runtime(self) -> None:
+        if self.postgres_password and self.database_url.startswith("postgresql"):
+            self.database_url = make_url(self.database_url).set(
+                password=self.postgres_password
+            ).render_as_string(hide_password=False)
+        if self.app_env.strip().lower() in {"prod", "production"}:
+            key = self.admin_api_key.strip()
+            if len(key) < 32 or key.lower().startswith("replace_with"):
+                raise RuntimeError("ADMIN_API_KEY produksi harus unik dan minimal 32 karakter.")
+            db_url = make_url(self.database_url)
+            if db_url.get_backend_name() == "postgresql" and (
+                not db_url.password or db_url.password == "alwaystous_dev_secret"
+            ):
+                raise RuntimeError("Password PostgreSQL produksi wajib dikonfigurasi.")
+
 
 @lru_cache
 def get_settings() -> Settings:
     settings = Settings()
+    settings.validate_runtime()
     settings.ensure_local_data_dir()
     return settings

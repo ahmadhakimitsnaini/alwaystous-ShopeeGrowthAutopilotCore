@@ -60,7 +60,7 @@ cloudflared tunnel --url http://127.0.0.1:8000
 ```bash
 .venv/bin/arq app.worker.WorkerSettings
 ```
-Atau jalankan semua layanan (FastAPI + Worker ARQ + PostgreSQL + Redis + Caddy HTTPS) sekaligus dengan Docker:
+Untuk menjalankan API, worker, PostgreSQL, Redis, Telegram dan Caddy dengan Docker, isi `POSTGRES_PASSWORD` di `.env` terlebih dahulu. Lihat [panduan deployment](docs/DEPLOYMENT.md) untuk konfigurasi dan smoke test.
 ```bash
 docker compose up -d --build
 ```

@@ -126,7 +126,7 @@ def test_margin_guard_and_tier_variation_builder() -> None:
 
 @pytest.mark.asyncio
 async def test_publish_single_product_uploads_image_creates_unlist_with_variants_and_saves_hpp(
-    pub_settings: Settings, pub_db_session: AsyncSession, tmp_path: Path
+    pub_settings: Settings, pub_db_session: AsyncSession, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     img_path = tmp_path / "kaos_hitam.jpg"
     img_path.write_bytes(FAKE_JPEG_BYTES)
@@ -157,7 +157,7 @@ async def test_publish_single_product_uploads_image_creates_unlist_with_variants
                 json={
                     "response": {
                         "item_id": 900101,
-                        "model": [{"model_id": 7001}, {"model_id": 7002}],
+                        "model": [{"model_id": 7002, "tier_index": [1]}, {"model_id": 7001, "tier_index": [0]}],
                     }
                 },
             )
@@ -188,6 +188,23 @@ async def test_publish_single_product_uploads_image_creates_unlist_with_variants
         ],
     )
 
+    from app.modules import product_publisher
+
+    record_hpp = product_publisher.upsert_product_hpp
+
+    async def fail_on_variant(*args, **kwargs):
+        if kwargs["model_id"]:
+            raise RuntimeError("simulated cost write failure")
+        return await record_hpp(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(product_publisher, "upsert_product_hpp", fail_on_variant)
+        with pytest.raises(RuntimeError, match="simulated cost write failure"):
+            await publish_single_product(
+                pub_db_session, pub_settings, client, tm, draft, allowed_file_root=tmp_path,
+            )
+    await pub_db_session.rollback()
+
     res = await publish_single_product(
         pub_db_session,
         pub_settings,
@@ -196,6 +213,7 @@ async def test_publish_single_product_uploads_image_creates_unlist_with_variants
         draft,
         allowed_file_root=tmp_path,
     )
+    assert len(recorded_add_payloads) == len(recorded_tier_payloads) == 1
     assert res.item_id == 900101
     assert res.item_status == "UNLIST"  # default aman
     assert res.image_ids == ["img_shopee_001"]

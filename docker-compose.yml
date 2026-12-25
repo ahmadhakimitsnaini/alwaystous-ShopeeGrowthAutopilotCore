@@ -4,7 +4,7 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: alwaystous
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-alwaystous_dev_secret}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Isi POSTGRES_PASSWORD di .env}
       POSTGRES_DB: alwaystous
     volumes:
       - pg_data:/var/lib/postgresql/data
@@ -30,8 +30,9 @@ services:
     build: .
     restart: unless-stopped
     env_file: .env
-    environment:
-      DATABASE_URL: postgresql+asyncpg://alwaystous:${POSTGRES_PASSWORD:-alwaystous_dev_secret}@postgres:5432/alwaystous
+    environment: &app_environment
+      DATABASE_URL: postgresql+asyncpg://alwaystous@postgres:5432/alwaystous
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Isi POSTGRES_PASSWORD di .env}
       REDIS_URL: redis://redis:6379/0
       USE_REDIS_QUEUE: "true"
       RUN_MIGRATIONS: "true"
@@ -46,7 +47,7 @@ services:
       timeout: 5s
       retries: 5
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
 
   worker:
     build: .
@@ -54,9 +55,7 @@ services:
     command: arq app.worker.WorkerSettings
     env_file: .env
     environment:
-      DATABASE_URL: postgresql+asyncpg://alwaystous:${POSTGRES_PASSWORD:-alwaystous_dev_secret}@postgres:5432/alwaystous
-      REDIS_URL: redis://redis:6379/0
-      USE_REDIS_QUEUE: "true"
+      <<: *app_environment
       RUN_MIGRATIONS: "false"
     depends_on:
       postgres:
@@ -66,9 +65,23 @@ services:
       api:
         condition: service_healthy
 
+  telegram:
+    build: .
+    restart: "on-failure"
+    command: python -m app.telegram_runner
+    env_file: .env
+    environment:
+      <<: *app_environment
+      RUN_MIGRATIONS: "false"
+    depends_on:
+      api:
+        condition: service_healthy
+
   caddy:
     image: caddy:2-alpine
     restart: unless-stopped
+    environment:
+      APP_DOMAIN: ${APP_DOMAIN:-localhost}
     ports:
       - "80:80"
       - "443:443"

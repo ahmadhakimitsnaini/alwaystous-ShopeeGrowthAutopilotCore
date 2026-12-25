@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+from sqlalchemy.engine import Connection
 
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -10,7 +15,6 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from app.config import Settings, get_settings
-from app.db.models import Base
 
 
 def build_engine(settings: Settings | None = None) -> AsyncEngine:
@@ -52,7 +56,19 @@ def get_session_factory() -> async_sessionmaker[AsyncSession]:
 async def init_db(engine: AsyncEngine | None = None) -> None:
     target_engine = engine or get_engine()
     async with target_engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_upgrade_schema)
+
+
+def _upgrade_schema(connection: Connection) -> None:
+    root = Path(__file__).resolve().parents[2]
+    cfg = Config(str(root / "alembic.ini"))
+    cfg.set_main_option("script_location", str(root / "alembic"))
+    cfg.attributes.update(connection=connection, adopt_legacy_sqlite=True)
+    command.upgrade(cfg, "head")
+    if cfg.attributes.pop("legacy_detected", False):
+        cfg.attributes.pop("adopt_legacy_sqlite")
+        command.stamp(cfg, "0001_initial_phase1")
+        command.upgrade(cfg, "head")
 
 
 async def get_db_session() -> AsyncIterator[AsyncSession]:

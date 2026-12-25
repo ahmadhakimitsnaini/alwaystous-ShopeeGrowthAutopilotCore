@@ -48,6 +48,7 @@ def test_settings() -> Settings:
         min_safe_margin_pct=15.0,
         cold_shop_hours=36,
         reactive_promo_auto_activate=False,
+        reactive_promo_allow_shop_voucher=True,
         reactive_promo_default_discount_pct=5.0,
         reactive_promo_min_basket_idr=50000,
     )
@@ -219,6 +220,13 @@ async def test_reactive_promo_margin_guard_and_emergency_stop(
                 200,
                 json={"access_token": "tok_ok", "refresh_token": "ref_ok", "expire_in": 14400},
             )
+        if request.url.path == "/api/v2/product/get_item_list":
+            return httpx.Response(200, json={"response": {"item": [{"item_id": 201}],
+                                                         "has_next_page": False}})
+        if request.url.path == "/api/v2/product/get_item_base_info":
+            return httpx.Response(200, json={"response": {"item_list": [{
+                "item_id": 201, "has_model": False, "price_info": [{"current_price": 100000}],
+            }]}})
         if request.url.path == "/api/v2/voucher/add_voucher":
             return httpx.Response(200, json={"response": {"voucher_id": 778899}})
         if request.url.path in {"/api/v2/voucher/end_voucher", "/api/v2/voucher/delete_voucher"}:
@@ -278,6 +286,13 @@ async def test_reactive_promo_semi_auto_approve_and_dismiss_are_idempotent(
                 200,
                 json={"access_token": "tok_ok", "refresh_token": "ref_ok", "expire_in": 14400},
             )
+        if request.url.path == "/api/v2/product/get_item_list":
+            return httpx.Response(200, json={"response": {"item": [{"item_id": 202}],
+                                                         "has_next_page": False}})
+        if request.url.path == "/api/v2/product/get_item_base_info":
+            return httpx.Response(200, json={"response": {"item_list": [{
+                "item_id": 202, "has_model": False, "price_info": [{"current_price": 100000}],
+            }]}})
         if request.url.path == "/api/v2/voucher/add_voucher":
             add_voucher_calls += 1
             return httpx.Response(200, json={"response": {"voucher_id": 889900}})
@@ -298,6 +313,19 @@ async def test_reactive_promo_semi_auto_approve_and_dismiss_are_idempotent(
     assert ev.promo_run is not None
     assert ev.promo_run.status == "recommended"
     assert add_voucher_calls == 0
+
+    await upsert_product_hpp(
+        db_session, item_id=202, product_name="Produk Semi Auto",
+        hpp_idr=95000, selling_price_idr=100000,
+    )
+    blocked = await activate_recommended_promo(
+        db_session, test_settings, client, tm, promo_run_id=ev.promo_run.id
+    )
+    assert not blocked.ok and add_voucher_calls == 0
+    await upsert_product_hpp(
+        db_session, item_id=202, product_name="Produk Semi Auto",
+        hpp_idr=40000, selling_price_idr=100000,
+    )
 
     # Approve pertama -> panggil add_voucher sekali & status jadi active
     res_approve_1 = await activate_recommended_promo(
@@ -350,6 +378,7 @@ async def test_profit_summary_excludes_cancelled_orders(db_session: AsyncSession
                 order_created_at=now - timedelta(hours=2),
                 gross_amount_idr=100000,
                 escrow_amount_idr=91000,
+                escrow_available=True,
                 total_hpp_idr=50000,
                 net_profit_idr=41000,
                 margin_pct=41.0,
@@ -428,6 +457,10 @@ async def test_webhook_endpoint_verifies_hmac_signature(
         assert resp_ok.text == ""
         assert len(dispatched) == 1
         assert dispatched[0][1]["code"] == 1
+
+        duplicate = await ac.post("/webhooks/shopee", content=raw_body, headers={"Authorization": valid_sig})
+        assert duplicate.status_code == 200
+        assert len(dispatched) == 1
 
 
 @pytest.mark.asyncio
@@ -566,8 +599,8 @@ async def test_token_manager_parallel_refresh_executes_once_with_local_and_redis
     tokens_redis = await asyncio.gather(_worker_redis(), _worker_redis())
     assert tokens_redis == ["tok_fresh_once", "tok_fresh_once"]
     assert refresh_calls == 1
-    assert ("acquire", "lock:shopee:token:555001", 30) in lock_events
-    assert ("release", "lock:shopee:token:555001", 30) in lock_events
+    assert ("acquire", "lock:shopee:token:555001", 90) in lock_events
+    assert ("release", "lock:shopee:token:555001", 90) in lock_events
 
     await async_http.aclose()
     await engine.dispose()
@@ -699,7 +732,9 @@ def test_local_runner_registers_expected_apscheduler_jobs(test_settings: Setting
     scheduler = build_local_scheduler(test_settings)
     jobs = {job.id: job for job in scheduler.get_jobs()}
 
-    assert set(jobs.keys()) == {"auto_boost", "reactive_promo_check", "daily_profit_digest"}
+    assert set(jobs.keys()) == {
+        "auto_boost", "reactive_promo_check", "daily_profit_digest", "reconcile_pending_profits"
+    }
     assert isinstance(jobs["auto_boost"].trigger, IntervalTrigger)
     assert jobs["auto_boost"].trigger.interval == timedelta(hours=4)
     assert isinstance(jobs["reactive_promo_check"].trigger, IntervalTrigger)
@@ -750,7 +785,9 @@ async def test_webhook_processor_sends_low_stock_alert_on_order_update(
     factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
 
     async with factory() as s:
-        ev = WebhookEvent(code=3, shop_id=555001, payload={"code": 3}, processed=False)
+        ev = WebhookEvent(code=3, shop_id=555001, payload={
+            "code": 3, "shop_id": 555001, "data": {"ordersn": "ORD-LOW-1", "status": "READY_TO_SHIP"}
+        }, processed=False)
         s.add(ev)
         await s.commit()
         await s.refresh(ev)
@@ -797,9 +834,9 @@ async def test_webhook_processor_sends_low_stock_alert_on_order_update(
     monkeypatch.setattr(webhook_processor, "sync_single_order_profit", _fake_sync_order)
     monkeypatch.setattr(webhook_processor, "check_low_stock_items", _fake_low_stock)
 
-    await webhook_processor.process_webhook_event(
-        event_id=event_id,
-        payload={"code": 3, "shop_id": 555001, "data": {"ordersn": "ORD-LOW-1", "status": "READY_TO_SHIP"}},
+    await asyncio.gather(
+        webhook_processor.process_webhook_event(event_id),
+        webhook_processor.process_webhook_event(event_id),
     )
 
     assert len(sent_messages) == 2
@@ -807,3 +844,55 @@ async def test_webhook_processor_sends_low_stock_alert_on_order_update(
     assert "Stok Menipis" in sent_messages[1]
     assert "Kaos Premium" in sent_messages[1]
     await engine.dispose()
+
+
+def test_margin_guard_checks_lowest_sku_and_verifies_zero_hpp():
+    from app.db.models import ProductHPP
+    from app.modules.reactive_promo import evaluate_margin_safety
+
+    missing = ProductHPP(selling_price_idr=100000, hpp_idr=0, zero_hpp_confirmed=False)
+    thin = ProductHPP(selling_price_idr=100000, hpp_idr=95000, zero_hpp_confirmed=False)
+    kwargs = dict(proposed_discount_pct=10, min_safe_margin_pct=15)
+    assert evaluate_margin_safety(products=[missing, thin], **kwargs) == (False, 0, 0)
+    missing.zero_hpp_confirmed = True
+    assert evaluate_margin_safety(products=[missing, thin], **kwargs) == (False, -3.5, -13.5)
+
+    order = dict(order_items=[{"item_id": 1}], hpp_map={(1, 0): 0},
+                 gross_amount_idr=100000, escrow_amount_idr=90000)
+    assert calculate_order_profit(**order).hpp_missing
+    assert not calculate_order_profit(**order, confirmed_zero_keys={(1, 0)}).hpp_missing
+
+
+@pytest.mark.asyncio
+async def test_profit_is_reconciled_when_completed_order_receives_escrow(test_settings, db_session):
+    from app.modules.profit_radar import sync_single_order_profit
+
+    escrow = None
+
+    def handler(request):
+        if request.url.path.endswith("/auth/token/get"):
+            return httpx.Response(200, json={"access_token": "a", "refresh_token": "r"})
+        if request.url.path.endswith("/order/get_order_detail"):
+            return httpx.Response(200, json={"response": {"order_list": [{
+                "order_status": "COMPLETED", "total_amount": 100000,
+                "item_list": [{"item_id": 104, "model_quantity_purchased": 1}],
+            }]}})
+        if request.url.path.endswith("/payment/get_escrow_detail"):
+            income = {} if escrow is None else {"escrow_amount": escrow}
+            return httpx.Response(200, json={"response": {"order_income": income}})
+        return httpx.Response(404, json={"error": "unexpected_path"})
+
+    async with httpx.AsyncClient(base_url=test_settings.shopee_host, transport=httpx.MockTransport(handler)) as http:
+        client = ShopeeClient(test_settings, http_client=http)
+        tm = TokenManager(test_settings, client)
+        await tm.exchange_code(db_session, code="code", shop_id=test_settings.shopee_shop_id)
+        await upsert_product_hpp(db_session, item_id=104, product_name="Sample", hpp_idr=70000)
+        first = await sync_single_order_profit(db_session, test_settings, client, tm, order_sn="PENDING")
+        assert not first.escrow_available
+        summary = await get_profit_summary(db_session, shop_id=test_settings.shopee_shop_id)
+        assert (summary.pending_order_count, summary.verified_order_count, summary.total_net_profit_idr) == (1, 0, 0)
+        escrow = 85000
+        for _ in range(2):
+            await sync_single_order_profit(db_session, test_settings, client, tm, order_sn="PENDING")
+        summary = await get_profit_summary(db_session, shop_id=test_settings.shopee_shop_id)
+        assert (summary.pending_order_count, summary.verified_order_count, summary.total_net_profit_idr) == (0, 1, 15000)
