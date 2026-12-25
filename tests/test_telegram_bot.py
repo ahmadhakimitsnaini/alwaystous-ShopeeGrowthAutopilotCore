@@ -102,6 +102,7 @@ def bot_settings() -> Settings:
         admin_api_key="test-key",
         telegram_bot_token="123456:FAKE_TOKEN_FOR_CI_ONLY",
         telegram_admin_chat_id="999001",
+        reactive_promo_allow_shop_voucher=True,
     )
 
 
@@ -145,6 +146,7 @@ async def test_admin_commands_help_hpp_profit_sync_and_promo_flow(
                 order_created_at=datetime.now(timezone.utc),
                 gross_amount_idr=120000.0,
                 escrow_amount_idr=110000.0,
+                escrow_available=True,
                 total_hpp_idr=60000.0,
                 net_profit_idr=50000.0,
                 margin_pct=41.67,
